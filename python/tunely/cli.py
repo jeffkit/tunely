@@ -97,6 +97,7 @@ def main():
     help="数据库连接 URL（未提供时回退 env WS_TUNNEL_DATABASE_URL，再回退 sqlite+aiosqlite:///./data/tunely.db）",
 )
 @click.option("--api-key", "-k", help="管理 API 密钥（未提供时回退读环境变量 WS_TUNNEL_ADMIN_API_KEY）")
+@click.option("--jwt-secret", default=None, help="JWT 共享密钥（未提供时回退读环境变量 WS_TUNNEL_JWT_SECRET；设置后创建隧道需 Bearer JWT）")
 @click.option("--ws-path", default="/ws/tunnel", help="WebSocket 路径")
 @click.option("--cors-origins", default="", help="CORS 允许的来源（逗号分隔；* 表示全部；默认空 = 仅同源）")
 @click.option("--ssl-certfile", default=None, help="控制面 TLS 证书（PEM）；与 --ssl-keyfile 成对提供后以 HTTPS/WSS 终止（缺省回退读 TUNELY_SSL_CERT_FILE）")
@@ -108,6 +109,7 @@ def serve(
     domain: str,
     database: str | None,
     api_key: str,
+    jwt_secret: str | None,
     ws_path: str,
     cors_origins: str,
     ssl_certfile: str | None,
@@ -120,6 +122,10 @@ def serve(
     # --api-key 未显式提供时回退到环境变量（避免密钥只能经命令行传入、被 ps 看到）
     if api_key is None:
         api_key = os.environ.get("WS_TUNNEL_ADMIN_API_KEY")
+    # --jwt-secret 同款回退：缺省时必须读 WS_TUNNEL_JWT_SECRET，否则 create_full_app
+    # 显式传 None 会覆盖 pydantic-settings 的 env 读取（api-key/database_url 两次同款修复，jwt 曾漏网）
+    if jwt_secret is None:
+        jwt_secret = os.environ.get("WS_TUNNEL_JWT_SECRET")
     # --database 未显式提供时回退 env（WS_TUNNEL_DATABASE_URL），否则内置默认
     database = _resolve_database_url(database)
 
@@ -151,6 +157,7 @@ def serve(
         domain=domain,
         database_url=database,
         admin_api_key=api_key,
+        jwt_secret=jwt_secret,
         ws_path=ws_path,
         ssl_certfile=ssl_certfile,
         ssl_keyfile=ssl_keyfile,

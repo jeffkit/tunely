@@ -69,3 +69,42 @@ def test_serve_explicit_database_flag_wins(monkeypatch):
     result = CliRunner().invoke(serve, ["-D", "sqlite+aiosqlite:///./cli.db"])
     assert result.exit_code == 0, result.output
     assert received["database_url"] == "sqlite+aiosqlite:///./cli.db"
+
+
+def test_serve_env_jwt_secret_reaches_run_app(monkeypatch):
+    """端到端：WS_TUNNEL_JWT_SECRET 缺省 --jwt-secret 时必须进入 run_app
+
+    回归背景（0.12.x）：serve 从不透传 jwt_secret，create_full_app 显式
+    TunnelServerConfig(jwt_secret=None) 覆盖 pydantic-settings 的 env 读取，
+    WS_TUNNEL_JWT_SECRET 静默失效——/api/info 恒报 required: false。
+    """
+    received = {}
+
+    def fake_run_app(**kwargs):
+        received.update(kwargs)
+
+    monkeypatch.setattr("tunely.app.run_app", fake_run_app)
+    monkeypatch.delenv("WS_TUNNEL_JWT_SECRET", raising=False)
+
+    CliRunner().invoke(serve, [])
+    assert received.get("jwt_secret") is None
+
+    monkeypatch.setenv("WS_TUNNEL_JWT_SECRET", "env-jwt-secret")
+    result = CliRunner().invoke(serve, [])
+    assert result.exit_code == 0, result.output
+    assert received["jwt_secret"] == "env-jwt-secret"
+
+
+def test_serve_explicit_jwt_secret_flag_wins(monkeypatch):
+    """显式 --jwt-secret 优先于 env（与 api-key 同款优先级）"""
+    received = {}
+
+    def fake_run_app(**kwargs):
+        received.update(kwargs)
+
+    monkeypatch.setattr("tunely.app.run_app", fake_run_app)
+    monkeypatch.setenv("WS_TUNNEL_JWT_SECRET", "env-jwt-secret")
+
+    result = CliRunner().invoke(serve, ["--jwt-secret", "cli-jwt-secret"])
+    assert result.exit_code == 0, result.output
+    assert received["jwt_secret"] == "cli-jwt-secret"
