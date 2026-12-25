@@ -67,27 +67,24 @@ typescript/src/
 ```bash
 cd python
 
-# Install in editable mode
-pip install -e .
-
-# Install with dev dependencies
-pip install -e ".[dev]"
+# Create the locked environment (.venv from uv.lock, including the `dev` dependency group) — same as CI
+uv sync
 
 # Run linting (ruff)
 ruff check tunely
 
-# Run tests
-pytest
+# Run tests — always through uv (or an activated .venv), never with the bare system python
+uv run pytest
 
 # Run specific test file
-pytest tests/test_server.py
+uv run pytest tests/test_server.py
 
 # Run tests with coverage
-pytest --cov=tunely
+uv run pytest --cov=tunely
 
 # Database migrations
-alembic revision --autogenerate -m "description"
-alembic upgrade head
+uv run alembic revision --autogenerate -m "description"
+uv run alembic upgrade head
 
 # Run example showcase
 cd examples && python demo.py
@@ -98,6 +95,8 @@ tunely server --port 8080
 # Run CLI client
 tunely connect --server ws://localhost:8080/ws/tunnel --token tun_xxx --target http://localhost:8090
 ```
+
+Always run Python tooling through `uv run` (or an activated `python/.venv`). The bare system interpreter also loads unrelated packages from the user site (`~/.local/lib/python3.x/site-packages`); with newer `starlette`/`anyio` than `uv.lock` there, `tests/test_server_072_version.py` has been seen to hang indefinitely inside `TestClient.__exit__` (intermittently), so the whole run stalls instead of failing.
 
 ### TypeScript Development
 
@@ -176,7 +175,7 @@ Common error scenarios:
 
 ## Testing Strategy
 
-- Python tests use `pytest` with `pytest-asyncio` for async tests
+- Python tests use `pytest` with `pytest-asyncio` for async tests, run from `python/` as `uv run pytest`
 - TypeScript tests use `vitest`
 - Admin console uses `vitest` with `@testing-library/react`
 - Repository tests mock database with SQLite in-memory
