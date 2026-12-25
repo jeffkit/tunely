@@ -1503,7 +1503,7 @@ dependencies = [
  "base64 0.23.1",
  "clap",
  "futures-util",
- "rand 0.8.8",
+ "rand 0.10.3",
  "rand_chacha 0.10.0",
  "reqwest",
  "serde",
