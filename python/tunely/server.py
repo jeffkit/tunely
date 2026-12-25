@@ -538,7 +538,7 @@ class TunnelManager:
                 return
             if websocket is not None and conn.websocket is not websocket:
                 logger.info(
-                    f"跳过注销: token={token} 已被新连接接管 (domain={conn.domain})"
+                    f"跳过注销: token={token[:8]}… 已被新连接接管 (domain={conn.domain})"
                 )
                 return
             self._connections.pop(token, None)
