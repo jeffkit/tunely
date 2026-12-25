@@ -16,8 +16,35 @@ examples/
 ├── tcp_http_demo.py             # TCP 模式：HTTP 请求示例
 ├── tcp_sse_demo.py              # TCP 模式：SSE 流式响应示例
 ├── tcp_websocket_demo.py        # TCP 模式：WebSocket 示例
-└── tcp_client_advanced.py       # TCP 客户端高级用法
+├── tcp_client_advanced.py       # TCP 客户端高级用法
+│
+├── udp_demo.py                  # UDP 模式：一键演示脚本
+├── udp_demo_server.py           # UDP 模式：隧道服务端（含 UDP 监听端口）
+└── udp_demo_client.py           # UDP 模式：隧道客户端
 ```
+
+## UDP 隧道示例
+
+UDP 自 0.11 起是协议 v2 的一等能力（`SERVER_CAPABILITIES = ["binary_frames", "udp"]`）。
+服务端为 `udp_listen` 端口开真实 UDP socket：外部首包触发 `udp_open`（JSON 控制面）+
+`0x03` 二进制帧（数据面）经 WebSocket 透传到隧道客户端，客户端按 `session_id` 建到
+目标的 UDP socket 转发，回包按会话路由回原外部地址。
+
+### 运行
+
+```bash
+cd examples
+python udp_demo.py
+```
+
+演示脚本一键拉起：
+- `udp_demo_server.py` — 隧道服务端，`udp_listen="8095:udp-demo"` 开 UDP 监听（HTTP 管理面 8085，避开 demo.py 的 8080）
+- `udp_demo_client.py` — 隧道客户端，target 指向 UDP echo 目标服务（127.0.0.1:8091）
+- 外部数据报 `127.0.0.1:8095` → 隧道 → echo 目标 → 原路返回
+
+手动运行时按同样顺序分别启动 `udp_demo_server.py` / `udp_demo_client.py` 即可
+（token 从创建隧道接口获取）。会话空闲 60 秒（默认 `udp_session_timeout`）后由
+服务端 sweeper 回收；`udp_max_sessions` 限制每隧道会话数上限。
 
 ## 隧道模式说明
 
@@ -170,6 +197,15 @@ python tcp_websocket_demo.py   # WebSocket over TCP
 - ✅ SSH
 - ✅ SMTP/IMAP
 - ✅ 自定义 TCP 协议
+
+### Q: UDP 隧道如何工作？
+
+服务端按 `udp_listen` 配置开 UDP 监听，每个外部源地址映射为一个会话：
+- 外部首包 → 服务端发 `udp_open` + `0x03` 帧 → 客户端建到目标的 UDP socket
+- 后续数据双向透传（同源不再重复 `udp_open`）
+- 回包按会话路由回原外部地址；空闲超时或 WS 断连时回收会话
+
+完整链路见 [UDP 隧道示例](#udp-隧道示例)。
 
 ### Q: TCP 模式的性能如何？
 
