@@ -34,8 +34,8 @@ importers:
         specifier: ^7.0.2
         version: 7.1.2
       undici-types:
-        specifier: ^7.22.0
-        version: 7.22.0
+        specifier: ^8.14.1
+        version: 8.14.1
       vitest:
         specifier: ^1.2.0
         version: 1.6.1(@types/node@26.6.12)
@@ -726,8 +726,8 @@ packages:
   ufo@1.6.3:
     resolution: {integrity: sha512-yDJTmhydvl5lJzBmy/hyOAA0d+aqCBuwl818haVdYCRrWV84o7YyeVm4QlVHStqNrrJSTb6jKuFAVqAFsr+K3Q==}
 
-  undici-types@7.22.0:
-    resolution: {integrity: sha512-RKZvifiL60xdsIuC80UY0dq8Z7DbJUV8/l2hOVbyZAxBzEeQU4Z58+4ZzJ6WN2Lidi9KzT5EbiGX+PI/UGYuRw==}
+  undici-types@8.14.1:
+    resolution: {integrity: sha512-yzyRonQ9qjBl2nyeY0t5/7K6j54Liqfi7zPRCn+GH1a+sIAUG+PMatjpIeKyZKgphmKmvtl5nX7xa3J6RJMqgQ==}
 
   undici-types@8.9.0:
     resolution: {integrity: sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg==}
@@ -1356,7 +1356,7 @@ snapshots:
 
   ufo@1.6.3: {}
 
-  undici-types@7.22.0: {}
+  undici-types@8.14.1: {}
 
   undici-types@8.9.0: {}
 
