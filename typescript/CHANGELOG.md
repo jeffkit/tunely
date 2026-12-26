@@ -6,6 +6,41 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-10-13
+
+### Added
+
+- **客户端支持 UDP 转发（协议 v2 `udp` 能力，对齐 py / rust）**：
+  - auth 声明追加 `"udp"`（`CLIENT_CAPABILITIES`）；协商结果仍以
+    `AuthOk.capabilities` 为准（缺字段 = 空集合，旧服务端不投递 UDP 流量）。
+  - 控制面：收 `udp_open`（服务端 → 客户端）→ 建到 target(host:port) 的
+    `dgram.Socket`（连接型，每会话一个）+ 起回包收发；`udp_close`（双向）
+    结束会话。未协商连接收到 `udp_open` / `udp_close` → 防御性丢弃 + warning，
+    连接不断。
+  - 数据面：`0x03 = udp_data` 二进制帧（`[0x02][0x03][16B session_id][payload]`，
+    一帧一报文不拼接，双向）。`framing.ts` 新增 `encodeUdpDataFrame` /
+    `decodeUdpDataFrame` / `FRAME_TYPE_UDP_DATA`，与 tcp_data（0x01）帧类型互斥。
+  - 回包路径：目标回包经发送串行链顺序回发 0x03 帧（一帧一报文），
+    背压复用 WS 发送闸门；本地队列上限 64 条，队满丢包（UDP 有损语义，
+    不积压内存）。
+  - 清理路径：socket 错误（连接型 socket 的 ICMP 不可达在 `error` 事件上报）
+    → 清理会话 + 回执 `udp_close(reason=socket error: …)`（幂等）；服务端
+    `udp_close`（空闲超时回收）→ 关本地 socket、不回执；WS 断连 / `stop()` →
+    全量清理（socket 不跨连接复用，重连后服务端以新 session_id 重建）。
+  - wire 一致性：`spec/conformance/wire.json` 的 3 个 udp 场景
+    （`udp_open_new_session` / `udp_close_with_reason` /
+    `udp_close_without_reason`）补进 `protocol.conformance.test.ts`；
+    0x03 帧与 py/rust 同已知向量（`00112233-4455-4677-8899-aabbccddeeff` +
+    `"hi"`）。
+- 新增测试：`client.test.ts` UDP 组（auth 声明、双向打流通、未协商门控、
+  畸形帧/未知会话丢弃、服务端 udp_close、WS 断连全量清理、目标不可达回执、
+  重复 udp_open 去重）；`framing.test.ts` udp_data 帧组。
+
+### 不变
+
+- HTTP 请求路径 / SSE / chunked_http 行为零改动；TCP 模式（0x01 帧）wire 不变。
+- 未协商 udp 的连接行为与 0.5.0 一致（服务端不投递 UDP 流量，客户端无感知）。
+
 ## [0.5.0] - 2026-10-12
 
 ### Added

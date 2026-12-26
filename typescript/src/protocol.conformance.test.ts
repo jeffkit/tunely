@@ -119,7 +119,7 @@ describe('Protocol Conformance - 能力协商（协议 v2）', () => {
   });
 
   it('createAuthMessage 默认声明已实现能力：线上键为五键（含 capabilities）', () => {
-    // T2 起声明 binary_frames，T3 起追加 chunked_http（CLIENT_CAPABILITIES）
+    // T2 起声明 binary_frames，T3 起追加 chunked_http，T4 起追加 udp（CLIENT_CAPABILITIES）
     const wire = JSON.stringify(createAuthMessage('tok_local', false));
     const msg = parseMessage(wire) as Extract<Message, { type: MessageType.AUTH }>;
 
@@ -130,7 +130,7 @@ describe('Protocol Conformance - 能力协商（协议 v2）', () => {
       'token',
       'type',
     ]);
-    expect(msg.capabilities).toEqual(['binary_frames', 'chunked_http']);
+    expect(msg.capabilities).toEqual(['binary_frames', 'chunked_http', 'udp']);
   });
 
   it('createAuthMessage 可覆盖 capabilities：传空数组 = 不声明任何能力（0.7.x 行为）', () => {
@@ -338,6 +338,60 @@ describe('Protocol Conformance - TCP 模式消息', () => {
   });
 });
 
+describe('Protocol Conformance - UDP 模式消息（协议 v2 T4）', () => {
+  // 与 spec/conformance/wire.json 的 udp_open_new_session / udp_close_with_reason /
+  // udp_close_without_reason 同源（py/rust 消费同一 fixture，TS 侧内联对齐）
+  it('udp_open：session_id 并 roundtrip（timestamp 冗余字段容忍）', () => {
+    const wire =
+      '{"type":"udp_open","session_id":"3f2a1b4c-5d6e-4f80-9a1b-2c3d4e5f6a7b","timestamp":"' +
+      TS +
+      '"}';
+    const msg = parseMessage(wire) as Extract<Message, { type: MessageType.UDP_OPEN }>;
+
+    expect(msg.type).toBe(MessageType.UDP_OPEN);
+    expect(msg.type).toBe('udp_open');
+    expect(msg.session_id).toBe('3f2a1b4c-5d6e-4f80-9a1b-2c3d4e5f6a7b');
+    expect(msg.timestamp).toBe(TS);
+    expect(msg).toEqual(roundtrip(msg));
+  });
+
+  it('udp_close：带 reason 并 roundtrip', () => {
+    const wire =
+      '{"type":"udp_close","session_id":"3f2a1b4c-5d6e-4f80-9a1b-2c3d4e5f6a7b","reason":"idle timeout","timestamp":"' +
+      TS +
+      '"}';
+    const msg = parseMessage(wire) as Extract<Message, { type: MessageType.UDP_CLOSE }>;
+
+    expect(msg.type).toBe(MessageType.UDP_CLOSE);
+    expect(msg.type).toBe('udp_close');
+    expect(msg.session_id).toBe('3f2a1b4c-5d6e-4f80-9a1b-2c3d4e5f6a7b');
+    expect(msg.reason).toBe('idle timeout');
+    expect(msg).toEqual(roundtrip(msg));
+  });
+
+  it('udp_close：reason=null 与缺 reason 两种 wire 形态都解析安全', () => {
+    // python udp_close_payload 恒带 "reason": null；rust 客户端缺省不发该键
+    const wireWithNull =
+      '{"type":"udp_close","session_id":"3f2a1b4c-5d6e-4f80-9a1b-2c3d4e5f6a7b","reason":null,"timestamp":"' +
+      TS +
+      '"}';
+    const withNull = parseMessage(wireWithNull) as Extract<
+      Message,
+      { type: MessageType.UDP_CLOSE }
+    >;
+    expect(withNull.type).toBe('udp_close');
+    expect(withNull.session_id).toBe('3f2a1b4c-5d6e-4f80-9a1b-2c3d4e5f6a7b');
+    expect(withNull.reason).toBeNull();
+    expect(withNull).toEqual(roundtrip(withNull));
+
+    const without = parseMessage(
+      '{"type":"udp_close","session_id":"3f2a1b4c-5d6e-4f80-9a1b-2c3d4e5f6a7b"}'
+    ) as Extract<Message, { type: MessageType.UDP_CLOSE }>;
+    expect(without.type).toBe('udp_close');
+    expect(without.reason).toBeUndefined();
+  });
+});
+
 describe('Protocol Conformance - 心跳消息', () => {
   it('ping：仅 type 与 timestamp 并 roundtrip', () => {
     const wire = '{"type":"ping","timestamp":"' + TS + '"}';
@@ -384,7 +438,7 @@ describe('Protocol Conformance - 客户端序列化形状（pydantic 兼容）',
     expect(msg.type).toBe('auth');
     expect(msg.token).toBe('tok_local');
     expect(msg.force).toBe(true);
-    expect(msg.capabilities).toEqual(['binary_frames', 'chunked_http']);
+    expect(msg.capabilities).toEqual(['binary_frames', 'chunked_http', 'udp']);
   });
 
   it('createPongMessage：线上键为 type/timestamp，type 为 "pong"', () => {
@@ -462,6 +516,8 @@ describe('Protocol Conformance - 未知类型容错', () => {
     expect(MessageType.TCP_CONNECT).toBe('tcp_connect');
     expect(MessageType.TCP_DATA).toBe('tcp_data');
     expect(MessageType.TCP_CLOSE).toBe('tcp_close');
+    expect(MessageType.UDP_OPEN).toBe('udp_open');
+    expect(MessageType.UDP_CLOSE).toBe('udp_close');
     expect(MessageType.PING).toBe('ping');
     expect(MessageType.PONG).toBe('pong');
   });

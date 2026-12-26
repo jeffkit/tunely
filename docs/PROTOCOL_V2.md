@@ -74,7 +74,7 @@
 
 ## 5. UDP 会话（T4，issue #4 落地）
 
-> **状态：已落地（2026-09-29，py 服务端 + py/rust 客户端；TS 本期不实现、不声明）。**
+> **状态：已落地（2026-09-29，py 服务端 + py/rust 客户端；TS 0.6.0 起补齐，三端对齐）。**
 > 实现清单见 PROTOCOL.md「UDP 会话语义」小节；能力登记表已注册 `udp`。
 
 原则：复用 v2 已有能力协商；数据面走二进制帧新帧型；**不做 base64 JSON 数据变体**（协商了 udp 就必然有 binary frame 通道）。✅
@@ -92,10 +92,10 @@
   - 回收：空闲超时 `WS_TUNNEL_UDP_SESSION_TIMEOUT`（默认 60s）→ 发 `udp_close` + 删映射，周期 sweeper；客户端先发 `udp_close` → 服务端删映射；隧道 WS 断连 → 该隧道全部会话清理；✅
   - 门控：连接未协商 `udp` 时收到外部 UDP 包 → 丢弃 + warning；✅
   - 上限：`WS_TUNNEL_UDP_MAX_SESSIONS`（默认 256/隧道，0=不限），超限丢包 + warning（UDP 无连接，防会话表被扫爆——**反射放大风险**：会话只回显给「已建立会话的 addr」，公网开 UDP 监听需自行评估暴露面）。✅
-- 客户端语义（rust + py；**TS 本期不实现、不声明**，登记表注明）：✅
+- 客户端语义（三端：rust + py + TS 0.6.0）：✅
   - 收 `udp_open` → 建到 target(host:port) 的 UDP socket（每会话一个）+ 起收包任务；✅
   - 收 `0x03` 帧 → `session.sendto(payload)`；✅
   - socket 收到回包 → `0x03` 帧回服务端；socket 超时/错误或收 `udp_close`/WS 断连 → 清理会话，主动发 `udp_close`；✅
   - auth 声明加 `"udp"`。✅
 - parse_message_fast：补 udp_open/udp_close 轻校验直构。✅
-- 版本：py **0.9.0** / rust **0.3.0** / ts 不动（实现期间不 bump，发布时统一）。部署顺序同 v2 纪律（服务端先行零风险）。
+- 版本：py **0.9.0** / rust **0.3.0** / ts **0.6.0**（UDP 客户端补齐时 bump）。部署顺序同 v2 纪律（服务端先行零风险）。

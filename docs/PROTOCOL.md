@@ -385,7 +385,7 @@ WS-Tunnel 协议定义了服务端和客户端之间的通信格式，基于 Web
 |--------|------|------|
 | `binary_frames` | 数据面（`tcp_data`）改走 WS binary 帧，去掉 base64+JSON 开销 | 已注册（v2 T2，见下节） |
 | `chunked_http` | 非 SSE 大响应按 `stream_start/chunk/end` 分块流式 | 已注册（v2 T3：服务端 + py/ts 客户端；rust 客户端不实现也不声明，见「chunked_http 语义」） |
-| `udp` | UDP 会话透传（`udp_open`/`udp_close` 控制面 + `0x03` 帧数据面） | 已注册（v2 T4：服务端 + py/rust 客户端；**TS 未实现也不声明**，见「UDP 会话语义」） |
+| `udp` | UDP 会话透传（`udp_open`/`udp_close` 控制面 + `0x03` 帧数据面） | 已注册（v2 T4：服务端 + 三端客户端） |
 
 > 实现落地后才由服务端注册进 `SERVER_CAPABILITIES` 并同步本表；声明了未注册的能力不会被协商启用。
 > 当前注册表：`["binary_frames", "chunked_http", "udp"]`。
@@ -457,8 +457,7 @@ WS-Tunnel 协议定义了服务端和客户端之间的通信格式，基于 Web
   不响应未建会话的源；但公网开 UDP 监听仍需自行评估暴露面（扫描可触发
   udp_open + 上行流量，务必配合防火墙/端口映射白名单）。
 - **UDP/TCP 同端口并存**：UDP 与 TCP 监听可用同一端口号（协议栈不同），配置互不干扰。
-- **客户端实现**：py + rust 声明并实现；**TS 客户端本期不实现、不声明**——
-  服务端对未协商连接本来就不投递 UDP 包，TS 客户端无感知。客户端语义：
+- **客户端实现**：三端客户端（py / rust / TS 0.6.0 起）均声明并实现。客户端语义：
   收 `udp_open` → 建到 target(host:port) 的 UDP socket（每会话一个）+ 起收包任务；
   收 `0x03` 帧 → `session.sendto(payload)`；socket 收到回包 → `0x03` 帧回服务端；
   socket 错误或收 `udp_close` / WS 断连 → 清理会话（socket 错误时主动回执 `udp_close`）。

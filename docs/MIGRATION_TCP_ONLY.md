@@ -120,7 +120,7 @@ TCP 模式白送的能力：SSE 真流式、chunked 上传、half-close、嵌套
 |---|---|---|---|
 | `CLIENT_CAPABILITIES` | 去 `chunked_http` | 去 `chunked_http`（protocol.ts:190） | 无需动（本就只有 binary_frames+udp） |
 | HTTP 执行路径 | 删 `_execute_request`(695)、SSE/chunked 分支、共享 httpx client | 删 `executeRequest`、SSE/chunked 阈值切换、undici 同源 fetch 特判 | 无（本就没有） |
-| TCP/UDP | 已支持，保留 | 已支持 TCP，保留；UDP 不声明照旧 | 已支持，保留 |
+| TCP/UDP | 已支持，保留 | 已支持，保留（0.6.0 起 UDP 已声明并实现） | 已支持，保留 |
 | 配置 | `max_response_bytes`/`stream_threshold_bytes` 删（1.0）；`target` 语义改为 `host:port`（兼容继续解析 URL 形式） | 同左（`TUNELY_STREAM_THRESHOLD_BYTES` 等） | 无 |
 | wire conformance | 随 wire.json 走 | **借机改为消费 wire.json**（现为手写内联副本），消除三端最后一处人工同步 | 随 wire.json 走 |
 

@@ -15,6 +15,7 @@ import { Agent, fetch as undiciFetch } from 'undici';
 // 选它而非 proxy-agent/global-agent：轻量零子依赖、仅做隧道建立、语义可预期
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import * as net from 'net';
+import * as dgram from 'dgram';
 import { validateProxy } from './proxy.js';
 import {
   AuthMessage,
@@ -34,8 +35,16 @@ import {
   TcpConnectMessage,
   TcpDataMessage,
   TcpCloseMessage,
+  UdpOpenMessage,
+  UdpCloseMessage,
 } from './protocol.js';
-import { decodeTcpDataFrame, encodeTcpDataFrame } from './framing.js';
+import {
+  decodeTcpDataFrame,
+  encodeTcpDataFrame,
+  decodeUdpDataFrame,
+  encodeUdpDataFrame,
+  FRAME_TYPE_UDP_DATA,
+} from './framing.js';
 
 export interface TunnelClientConfig {
   /** 服务端 WebSocket URL */
@@ -126,6 +135,24 @@ interface TcpConnState {
   writeChain: Promise<void>;
 }
 
+/** 目标 → 服务端方向回包队列上限：队满丢包（UDP 有损语义，不积压内存） */
+const UDP_QUEUE_MAXSIZE = 64;
+/** UDP 收包缓冲区：对齐主流 MTU 之上的裕量（更大的数据报被截断，UDP 语义可接受） */
+const UDP_RECV_BUF_SIZE = 65536;
+
+/** 单个本地 UDP 会话的状态（协议 v2 udp） */
+interface UdpSessionState {
+  socket: dgram.Socket;
+  /** 目标 → 服务端方向回包（有界队列，队满丢包） */
+  queue: Buffer[];
+  /** 回包 pump 运行标志（close 时置 false 使循环退出） */
+  pumping: boolean;
+  /** 是否已发送过 udp_close（保证幂等） */
+  closeSent: boolean;
+  /** 发往服务端的发送串行链：背压等待时保持 0x03 帧 / udp_close 顺序 */
+  sendChain: Promise<void>;
+}
+
 export class TunnelClient {
   private config: Required<TunnelClientConfig>;
   private ws: WebSocket | null = null;
@@ -141,6 +168,8 @@ export class TunnelClient {
 
   // TCP 模式：conn_id -> 本地连接状态
   private tcpConnections: Map<string, TcpConnState> = new Map();
+  // UDP 模式（协议 v2 udp）：session_id -> 本地会话状态
+  private udpSessions: Map<string, UdpSessionState> = new Map();
   // TCP 模式：目标服务地址（从 targetUrl 解析）
   private targetHost = 'localhost';
   private targetPort = 8080;
@@ -248,6 +277,7 @@ export class TunnelClient {
   stop(): void {
     this.running = false;
     this.cleanupTcpConnections();
+    this.cleanupUdpSessions();
     if (this.ws) {
       this.ws.close();
     }
@@ -319,8 +349,14 @@ export class TunnelClient {
       // → 按 text 处理），与既有测试兼容。
       ws.on('message', async (data: Buffer, isBinary?: boolean) => {
         try {
-          // 协议 v2 binary_frames：二进制消息 = tcp_data 帧（仅协商连接处理）
+          // 协议 v2 binary_frames：二进制消息 = 数据面帧（仅协商连接处理）。
+          // 帧类型 0x03 = udp_data 走 UDP 会话路径（另需该连接协商了 udp）；
+          // 0x01 及其余按 tcp_data 解帧
           if (isBinary) {
+            if (data.length >= 2 && data[1] === FRAME_TYPE_UDP_DATA) {
+              this.handleUdpFrame(data);
+              return;
+            }
             this.handleBinaryMessage(data);
             return;
           }
@@ -361,6 +397,14 @@ export class TunnelClient {
               this.handleTcpClose(message as TcpCloseMessage);
               break;
 
+            case MessageType.UDP_OPEN:
+              this.handleUdpOpen(message as UdpOpenMessage, ws);
+              break;
+
+            case MessageType.UDP_CLOSE:
+              this.handleUdpCloseFromServer(message as UdpCloseMessage);
+              break;
+
             default:
               console.warn(`未知消息类型: ${message.type}`);
           }
@@ -374,6 +418,8 @@ export class TunnelClient {
         clearInterval(keepaliveTimer);
         // WebSocket 断开后服务端会重新分配 conn_id，旧本地连接全部丢弃，防止泄漏
         this.cleanupTcpConnections();
+        // 协议 v2 udp：socket 不随重连跨连接复用（重连后服务端以新 session_id 重建）
+        this.cleanupUdpSessions();
         // 协商结果属于单条连接：断开后清空，重连重新认证协商
         this.negotiated = new Set();
         // 无论是正常关闭还是异常关闭，只要之前是已认证状态，都需要触发 onDisconnect
@@ -1054,6 +1100,196 @@ export class TunnelClient {
       state.socket.destroy();
     }
     this.tcpConnections.clear();
+  }
+
+  // ============== UDP 模式处理方法（协议 v2 udp） ==============
+
+  /**
+   * 处理 udp_open（服务端 → 客户端）：建到目标的 UDP socket（每会话一个）
+   * + 起回包 pump；socket 失败时回执 udp_close 通知服务端拆会话。
+   */
+  private handleUdpOpen(message: UdpOpenMessage, ws: WebSocket): void {
+    const sessionId = message.session_id;
+    // 能力门控：未协商 udp 的连接不该收到 udp_open（防御：丢弃）
+    if (!this.negotiated.has('udp')) {
+      console.warn('未协商 udp，忽略 udp_open');
+      return;
+    }
+    if (this.udpSessions.has(sessionId)) {
+      console.warn(`UDP 会话已存在，忽略重复的 udp_open: ${sessionId}`);
+      return;
+    }
+
+    let socket: dgram.Socket;
+    try {
+      socket = dgram.createSocket('udp4');
+      socket.connect(this.targetPort, this.targetHost);
+    } catch (error: any) {
+      console.error(
+        `UDP socket 建立失败: ${sessionId} -> ${this.targetHost}:${this.targetPort}, ${error?.message}`
+      );
+      this.sendUdpClose(ws, sessionId, 'target socket failed');
+      return;
+    }
+
+    const state: UdpSessionState = {
+      socket,
+      queue: [],
+      pumping: true,
+      closeSent: false,
+      sendChain: Promise.resolve(),
+    };
+    this.udpSessions.set(sessionId, state);
+
+    // 目标 → 服务端方向：回包入有界队列（队满丢包——UDP 有损语义），
+    // 由 pump 步进经串行链顺序回发 0x03 帧（一帧一报文，不拼接）
+    socket.on('message', (data: Buffer) => {
+      const current = this.udpSessions.get(sessionId);
+      if (!current || !current.pumping) return;
+      if (current.queue.length >= UDP_QUEUE_MAXSIZE) return;
+      current.queue.push(data);
+      current.sendChain = current.sendChain
+        .then(async () => {
+          if (!current.pumping) return;
+          const next = current.queue.shift();
+          if (!next) return;
+          await this.sendToWs(ws, encodeUdpDataFrame(sessionId, next));
+        })
+        .catch(() => {});
+    });
+
+    // 连接型 UDP socket 的 ICMP 错误（如目标端口不可达）在此上报：
+    // 会话收尾（回执 udp_close + 关 socket）
+    socket.on('error', (error: Error) => {
+      if (!this.udpSessions.has(sessionId)) return;
+      console.error(`UDP socket 错误: ${sessionId}, ${error.message}`);
+      this.teardownUdpSession(ws, sessionId, `socket error: ${error.message}`);
+    });
+
+    console.log(`UDP 会话已建立: ${sessionId} -> ${this.targetHost}:${this.targetPort}`);
+  }
+
+  /**
+   * WS 二进制消息中的 udp_data 帧（0x03）落地：解帧后写入会话的目标 socket
+   */
+  private handleUdpFrame(data: Buffer): void {
+    // 能力门控：未协商 udp 的连接不该收到 0x03 帧（防御：丢弃）
+    if (!this.negotiated.has('udp')) {
+      console.warn('未协商 udp，收到 udp_data 二进制帧已丢弃');
+      return;
+    }
+    let sessionId: string;
+    let payload: Uint8Array;
+    try {
+      ({ sessionId, payload } = decodeUdpDataFrame(data));
+    } catch (error) {
+      console.warn(`丢弃畸形 udp 帧: ${error}`);
+      return;
+    }
+    const state = this.udpSessions.get(sessionId);
+    if (!state) {
+      // 会话已被回收/尚未建立：丢弃（UDP 无连接语义）
+      console.warn(`收到未知 UDP 会话的数据: ${sessionId}`);
+      return;
+    }
+    try {
+      // sendto 连接型 socket；ICMP 不可达等错误在 'error' 事件收敛并触发会话清理
+      state.socket.send(Buffer.from(payload));
+    } catch (error: any) {
+      // socket.connect 尚未完成（udp_open 与首帧同 tick 到达的极端时序）：
+      // send 同步抛 ERR_SOCKET_BAD_PORT——排队到 connect 回调后重发一次
+      if (error?.code === 'ERR_SOCKET_BAD_PORT') {
+        state.socket.once('connect', () => {
+          try {
+            state.socket.send(Buffer.from(payload));
+          } catch (e: any) {
+            console.error(`UDP 写入目标失败: ${sessionId}, ${e?.message}`);
+          }
+        });
+        return;
+      }
+      console.error(`UDP 写入目标失败: ${sessionId}, ${error?.message}`);
+    }
+  }
+
+  /**
+   * 服务端关闭 UDP 会话（空闲超时回收等）：关本地 socket，
+   * 不回执 udp_close（发起方就是服务端）
+   */
+  private handleUdpCloseFromServer(message: UdpCloseMessage): void {
+    const state = this.udpSessions.get(message.session_id);
+    if (!state) {
+      console.warn(`尝试关闭未知 UDP 会话: ${message.session_id}`);
+      return;
+    }
+    this.udpSessions.delete(message.session_id);
+    state.closeSent = true;
+    state.pumping = false;
+    try {
+      state.socket.close();
+    } catch {
+      // 已关闭：忽略
+    }
+    console.log(
+      `关闭 UDP 会话: ${message.session_id} (reason=${message.reason || 'n/a'}）`
+    );
+  }
+
+  /**
+   * 会话收尾（本地侧 socket 错误触发）：从会话表移除 + 关 socket +
+   * 回执 udp_close（幂等：表里已不是本会话时不再发）
+   */
+  private teardownUdpSession(ws: WebSocket, sessionId: string, reason: string): void {
+    const state = this.udpSessions.get(sessionId);
+    if (!state || state.closeSent) return;
+    this.udpSessions.delete(sessionId);
+    this.sendUdpClose(ws, sessionId, reason);
+    state.pumping = false;
+    state.closeSent = true;
+    try {
+      state.socket.close();
+    } catch {
+      // 已关闭：忽略
+    }
+  }  /**
+   * 向服务端回执 udp_close（幂等：每条会话最多发送一次；
+   * 经串行链发送：排在未发完的 0x03 帧之后）
+   */
+  private sendUdpClose(ws: WebSocket, sessionId: string, reason?: string): void {
+    const state = this.udpSessions.get(sessionId);
+    if (state) {
+      if (state.closeSent) return;
+      state.closeSent = true;
+    }
+    const msg: UdpCloseMessage = {
+      type: MessageType.UDP_CLOSE,
+      session_id: sessionId,
+      reason: reason ?? null,
+      timestamp: new Date().toISOString(),
+    };
+    const chain = state ? state.sendChain : Promise.resolve();
+    chain
+      .then(() => this.sendToWs(ws, JSON.stringify(msg)))
+      .catch(() => {});
+  }
+
+  /**
+   * 丢弃全部本地 UDP 会话（WebSocket 断开或客户端停止时调用）
+   *
+   * 重连后服务端以新 session_id 重建会话；WS 已断开，回执无从发送，
+   * 直接静默关闭防止 socket 泄漏。
+   */
+  private cleanupUdpSessions(): void {
+    for (const state of this.udpSessions.values()) {
+      state.closeSent = true;
+      state.pumping = false;
+      try {
+        state.socket.close();
+      } catch {
+        // 已关闭：忽略
+      }
+    }
+    this.udpSessions.clear();
   }
 
   /**

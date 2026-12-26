@@ -26,6 +26,10 @@ export enum MessageType {
   TCP_DATA = 'tcp_data',
   TCP_CLOSE = 'tcp_close',
 
+  // UDP 模式（协议 v2 udp，数据面走 0x03 二进制帧）
+  UDP_OPEN = 'udp_open',
+  UDP_CLOSE = 'udp_close',
+
   // 心跳
   PING = 'ping',
   PONG = 'pong',
@@ -150,6 +154,24 @@ export interface TcpCloseMessage {
   timestamp?: string;
 }
 
+// ============== UDP 模式消息（协议 v2 udp） ==============
+
+/** UDP 会话建立（服务端 → 客户端）：外部首包到达，建会话并通知客户端建 socket */
+export interface UdpOpenMessage {
+  type: MessageType.UDP_OPEN;
+  /** 会话唯一 ID（36 字符 UUID），后续 0x03 帧 / udp_close 靠它关联 */
+  session_id: string;
+  timestamp?: string;
+}
+
+/** UDP 会话关闭（双向）：任一方结束会话（服务端空闲回收 / 客户端 socket 错误上报） */
+export interface UdpCloseMessage {
+  type: MessageType.UDP_CLOSE;
+  session_id: string;
+  reason?: string | null;
+  timestamp?: string;
+}
+
 // ============== 心跳消息 ==============
 
 export interface PingMessage {
@@ -176,6 +198,8 @@ export type Message =
   | TcpConnectMessage
   | TcpDataMessage
   | TcpCloseMessage
+  | UdpOpenMessage
+  | UdpCloseMessage
   | PingMessage
   | PongMessage;
 
@@ -184,10 +208,15 @@ export type Message =
 /**
  * 本客户端已实现并声明的能力（协议 v2 能力协商）。
  * 铁律：只许声明已实现的能力（声明了没实现 = 服务端会用而客户端解析不了 = 事故）。
- * T2 起实现 binary_frames；T3 起实现 chunked_http（非 SSE 大响应流式回传）。
+ * T2 起实现 binary_frames；T3 起实现 chunked_http（非 SSE 大响应流式回传）；
+ * T4 起实现 udp（UDP 会话透传，0x03 帧 + udp_open/udp_close）。
  * 新能力实现后在此追加。
  */
-export const CLIENT_CAPABILITIES: string[] = ['binary_frames', 'chunked_http'];
+export const CLIENT_CAPABILITIES: string[] = [
+  'binary_frames',
+  'chunked_http',
+  'udp',
+];
 
 export function createAuthMessage(
   token: string,

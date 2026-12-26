@@ -1220,6 +1220,309 @@ describe('TunnelClient - binary_frames（协议 v2）', () => {
   });
 });
 // ================================================================
+// 协议 v2 udp（T4）：UDP 会话透传
+// - auth 声明 'udp'；未协商收到 udp_open / 0x03 帧 → 丢弃 + warning（不断连）；
+// - udp_open → 建到目标（真实 UDP 回环 echo）的 dgram socket；
+//   0x03 帧下发 → 写目标；目标回包 → 0x03 帧回服务端；
+// - udp_close（服务端发起）→ 本地 socket 关闭；WS 断连 → 全量清理。
+// ================================================================
+
+import { decodeUdpDataFrame, encodeUdpDataFrame } from './framing.js';
+import * as dgram from 'dgram';
+import type { Socket as DgramSocket } from 'dgram';
+
+/** 启动真实 UDP echo 服务（127.0.0.1 随机端口），记录收到的数据报 */
+async function startUdpEchoServer(): Promise<{
+  port: number;
+  received: Buffer[];
+  close: () => Promise<void>;
+}> {
+  const received: Buffer[] = [];
+  const server = dgram.createSocket('udp4');
+  server.on('message', (data, rinfo) => {
+    received.push(Buffer.from(data));
+    server.send(data, rinfo.port, rinfo.address);
+  });
+  await new Promise<void>((resolve) => server.bind(0, '127.0.0.1', resolve));
+  const port = (server.address() as net.AddressInfo).port;
+  return {
+    port,
+    received,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      }),
+  };
+}
+
+/** sentBinaryFrames 的 UDP 子集：解出全部 0x03 帧 */
+function sentUdpFrames(
+  mockWs: MockWebSocket
+): Array<{ sessionId: string; payload: Buffer<ArrayBufferLike> }> {
+  return sentBinaryFrames(mockWs)
+    .map((frame): { sessionId: string; payload: Buffer<ArrayBufferLike> } | null => {
+      try {
+        const { sessionId, payload } = decodeUdpDataFrame(frame);
+        return { sessionId, payload: Buffer.from(payload) };
+      } catch {
+        return null;
+      }
+    })
+    .filter((v): v is { sessionId: string; payload: Buffer<ArrayBufferLike> } => v !== null);
+}
+
+/** 提取 mockWs 收到的 udp_close 控制面消息 */
+function sentUdpClose(
+  mockWs: MockWebSocket
+): Array<{ session_id: string; reason?: string | null }> {
+  return sentMessages(mockWs)
+    .filter((m) => m.type === 'udp_close')
+    .map((m) => ({ session_id: m.session_id, reason: m.reason }));
+}
+
+describe('TunnelClient - UDP 会话（协议 v2 T4）', () => {
+  let locals: Array<() => Promise<void> | void>;
+
+  beforeEach(() => {
+    locals = [];
+  });
+
+  afterEach(async () => {
+    for (const dispose of [...locals].reverse()) {
+      await dispose();
+    }
+    vi.clearAllMocks();
+  });
+
+  function track(
+    server: { close: () => Promise<void> },
+    client: TunnelClient,
+    runPromise: Promise<void>
+  ): void {
+    locals.push(async () => await server.close());
+    locals.push(async () => {
+      client.stop();
+      await runPromise.catch(() => {});
+    });
+  }
+
+  it('auth 声明 udp 能力', async () => {
+    const { client, mockWs, runPromise } = await createConnectedClient();
+    try {
+      mockWs.emit('open');
+      await new Promise((r) => setImmediate(r));
+      const authCall = (mockWs.send.mock.calls as string[][]).find(
+        (args) => typeof args[0] === 'string' && args[0].includes('"type":"auth"')
+      );
+      expect(authCall).toBeDefined();
+      const auth = JSON.parse(authCall![0]);
+      expect(auth.capabilities).toContain('udp');
+    } finally {
+      client.stop();
+      await runPromise.catch(() => {});
+    }
+  });
+
+  it('udp_open 建真实 socket；0x03 帧下发写目标；目标回包 0x03 帧回服务端（双向打流通）', async () => {
+    const echo = await startUdpEchoServer();
+    const { client, mockWs, runPromise } = await createTcpTestClient(
+      `http://127.0.0.1:${echo.port}`,
+      { capabilities: ['binary_frames', 'udp'] }
+    );
+    track(echo, client, runPromise);
+
+    const sessionId = '3f2a1b4c-5d6e-4f80-9a1b-2c3d4e5f6a7b';
+    mockWs.emit(
+      'message',
+      Buffer.from(JSON.stringify({ type: 'udp_open', session_id: sessionId }))
+    );
+    await waitUntil(() => ((client as any).udpSessions as Map<string, unknown>).has(sessionId));
+
+    // 服务端 → 客户端帧（isBinary=true）→ 写目标
+    const payload = Buffer.from('hello udp \x00\x01\xff');
+    mockWs.emit('message', encodeUdpDataFrame(sessionId, payload), true);
+    await waitUntil(() => echo.received.length >= 1);
+    expect(echo.received[0].equals(payload)).toBe(true);
+
+    // echo 回包 → 客户端 0x03 帧回服务端
+    await waitUntil(() => sentUdpFrames(mockWs).length >= 1);
+    const out = sentUdpFrames(mockWs)[0];
+    expect(out.sessionId).toBe(sessionId);
+    expect(out.payload.equals(payload)).toBe(true);
+    // 回发是二进制帧，无 JSON udp_data 变体（PROTOCOL_V2 §5：不做 base64 JSON 数据变体）
+    expect(sentMessages(mockWs).some((m) => m.type === 'udp_data')).toBe(false);
+  });
+
+  it('未协商 udp：udp_open 与 0x03 帧均丢弃，连接不断（ping/pong 仍工作）', async () => {
+    const { client, mockWs, runPromise } = await createConnectedClient();
+    try {
+      const sessionId = '99999999-9999-4999-8999-999999999999';
+      mockWs.emit(
+        'message',
+        Buffer.from(JSON.stringify({ type: 'udp_open', session_id: sessionId }))
+      );
+      mockWs.emit('message', encodeUdpDataFrame(sessionId, Buffer.from('junk')), true);
+      await new Promise((r) => setImmediate(r));
+
+      expect(((client as any).udpSessions as Map<string, unknown>).size).toBe(0);
+      expect(sentUdpClose(mockWs)).toHaveLength(0);
+
+      // 连接仍健康：ping → pong
+      mockWs.emit('message', Buffer.from(JSON.stringify({ type: 'ping' })));
+      await waitUntil(() => sentMessages(mockWs).some((m) => m.type === 'pong'));
+    } finally {
+      client.stop();
+      await runPromise.catch(() => {});
+    }
+  });
+
+  it('协商后收到畸形 udp 帧 / 未知会话帧：丢弃且连接不断', async () => {
+    const { client, mockWs, runPromise } = await createTcpTestClient('http://127.0.0.1:1', {
+      capabilities: ['binary_frames', 'udp'],
+    });
+    try {
+      const bad = encodeUdpDataFrame('88888888-8888-4888-9888-888888888888', Buffer.from('x'));
+      bad[0] = 0x7f;
+      mockWs.emit('message', bad, true);
+      // 过短帧 + 未知会话帧
+      mockWs.emit('message', Buffer.from([0x02, 0x03, 0x00]), true);
+      mockWs.emit(
+        'message',
+        encodeUdpDataFrame('77777777-7777-4777-8777-777777777777', Buffer.from('orphan')),
+        true
+      );
+      await new Promise((r) => setImmediate(r));
+
+      mockWs.emit('message', Buffer.from(JSON.stringify({ type: 'ping' })));
+      await waitUntil(() => sentMessages(mockWs).some((m) => m.type === 'pong'));
+    } finally {
+      client.stop();
+      await runPromise.catch(() => {});
+    }
+  });
+
+  it('服务端 udp_close（空闲回收）：本地 socket 关闭、会话出表、不回执 udp_close', async () => {
+    const echo = await startUdpEchoServer();
+    const { client, mockWs, runPromise } = await createTcpTestClient(
+      `http://127.0.0.1:${echo.port}`,
+      { capabilities: ['binary_frames', 'udp'] }
+    );
+    track(echo, client, runPromise);
+
+    const sessionId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+    mockWs.emit(
+      'message',
+      Buffer.from(JSON.stringify({ type: 'udp_open', session_id: sessionId }))
+    );
+    await waitUntil(() => ((client as any).udpSessions as Map<string, unknown>).has(sessionId));
+
+    mockWs.emit(
+      'message',
+      Buffer.from(
+        JSON.stringify({ type: 'udp_close', session_id: sessionId, reason: 'idle timeout' })
+      )
+    );
+    await waitUntil(() => !((client as any).udpSessions as Map<string, unknown>).has(sessionId));
+
+    // 服务端发起的关闭不回执 udp_close（发起方就是服务端）
+    await new Promise((r) => setImmediate(r));
+    expect(sentUdpClose(mockWs)).toHaveLength(0);
+  });
+
+  it('WS 断连：UDP 会话全量清理（socket 关闭、会话表清空）', async () => {
+    const echo = await startUdpEchoServer();
+    const { client, mockWs, runPromise } = await createTcpTestClient(
+      `http://127.0.0.1:${echo.port}`,
+      { capabilities: ['binary_frames', 'udp'] }
+    );
+    track(echo, client, runPromise);
+
+    const sessions = (client as any).udpSessions as Map<string, { socket: DgramSocket }>;
+    mockWs.emit(
+      'message',
+      Buffer.from(
+        JSON.stringify({ type: 'udp_open', session_id: 'bbbbbbbb-1111-4111-8111-111111111111' })
+      )
+    );
+    mockWs.emit(
+      'message',
+      Buffer.from(
+        JSON.stringify({ type: 'udp_open', session_id: 'bbbbbbbb-2222-4222-8222-222222222222' })
+      )
+    );
+    await waitUntil(() => sessions.size === 2);
+
+    // WS 断连 → close handler 清理全部会话：两个 socket 都触发 'close' 事件
+    const allClosed = new Promise<string>((resolve) => {
+      const socks = [...sessions.values()].map((s) => s.socket);
+      let n = 0;
+      for (const s of socks) {
+        s.once('close', () => {
+          n++;
+          if (n === 2) resolve('all-closed');
+        });
+      }
+    });
+    mockWs.emit('close');
+    expect(await allClosed).toBe('all-closed');
+    expect(sessions.size).toBe(0);
+  });
+
+  it('目标 socket 错误（目标不可达）：清理会话并回执 udp_close', async () => {
+    // 先占一个 UDP 端口再关闭，制造回环上无监听的不可达目标
+    const probe = dgram.createSocket('udp4');
+    await new Promise<void>((resolve) => probe.bind(0, '127.0.0.1', resolve));
+    const deadPort = (probe.address() as net.AddressInfo).port;
+    await new Promise<void>((resolve) => probe.close(resolve));
+
+    const { client, mockWs, runPromise } = await createTcpTestClient(
+      `http://127.0.0.1:${deadPort}`,
+      { capabilities: ['binary_frames', 'udp'] }
+    );
+    locals.push(async () => {
+      client.stop();
+      await runPromise.catch(() => {});
+    });
+
+    const sessionId = 'cccccccc-dddd-4eee-8eee-eeeeeeeeeeee';
+    mockWs.emit(
+      'message',
+      Buffer.from(JSON.stringify({ type: 'udp_open', session_id: sessionId }))
+    );
+    await waitUntil(() => ((client as any).udpSessions as Map<string, unknown>).has(sessionId));
+
+    // 数据报发往无监听端口 → ICMP 不可达 → socket 'error' → 会话收尾
+    mockWs.emit('message', encodeUdpDataFrame(sessionId, Buffer.from('ping')), true);
+    await waitUntil(() => sentUdpClose(mockWs).length >= 1, 4000);
+    expect(sentUdpClose(mockWs)[0].session_id).toBe(sessionId);
+    expect(((client as any).udpSessions as Map<string, unknown>).size).toBe(0);
+  });
+
+  it('重复 udp_open 被忽略（不建第二个 socket、不回执）', async () => {
+    const echo = await startUdpEchoServer();
+    const { client, mockWs, runPromise } = await createTcpTestClient(
+      `http://127.0.0.1:${echo.port}`,
+      { capabilities: ['binary_frames', 'udp'] }
+    );
+    track(echo, client, runPromise);
+
+    const sessionId = 'dddddddd-1111-4111-8111-111111111111';
+    mockWs.emit(
+      'message',
+      Buffer.from(JSON.stringify({ type: 'udp_open', session_id: sessionId }))
+    );
+    await waitUntil(() => ((client as any).udpSessions as Map<string, unknown>).has(sessionId));
+    mockWs.emit(
+      'message',
+      Buffer.from(JSON.stringify({ type: 'udp_open', session_id: sessionId }))
+    );
+    await new Promise((r) => setImmediate(r));
+
+    expect(((client as any).udpSessions as Map<string, unknown>).size).toBe(1);
+    expect(sentUdpClose(mockWs)).toHaveLength(0);
+  });
+});
+// ================================================================
 // 协议 v2 chunked_http（T3）：非 SSE 大响应流式回传
 // - 门控三条件：request.stream_ok + 协商 chunked_http + 阈值 > 0；
 // - Content-Length 已知超阈值直接流式；未知长度越过阈值就地切换；

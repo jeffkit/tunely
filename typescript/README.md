@@ -104,6 +104,24 @@ TCP 模式按原始字节透传，不做任何应用层解析，适合 WebSocket
 tunely connect --server wss://your-server/ws/tunnel --token tun_xxxxx --target http://127.0.0.1:8080
 ```
 
+## UDP 隧道模式（协议 v2 udp，0.6.0+）
+
+当服务端配置了 UDP 监听（`WS_TUNNEL_UDP_LISTEN="port:domain,..."`）时，客户端
+自动支持 UDP 模式（与 Python / Rust 客户端行为一致）：外部 UDP 数据报按
+`(监听端口, 外部 addr)` 组会话，客户端按 `udp_open` 指定的 `session_id` 建
+到 `targetUrl` 解析出的 `host:port` 的 `dgram.Socket`，数据报走 `0x03` 二进制帧
+双向透传（一帧一报文，不拼接）。
+
+会话由服务端管理：空闲超时（`WS_TUNNEL_UDP_SESSION_TIMEOUT`，默认 60s）服务端
+下发 `udp_close`，客户端关本地 socket；客户端 socket 出错时回执 `udp_close`；
+WS 断连时本连接全部会话清理（重连后服务端以新 session_id 重建）。
+
+```bash
+# 服务端配置 WS_TUNNEL_UDP_LISTEN=9081:your-domain 后，外部发往 :9081 的
+# UDP 数据报即到达本地 8080（UDP 与 TCP 监听可用同一端口号，协议栈不同）
+tunely connect --server wss://your-server/ws/tunnel --token tun_xxxxx --target http://127.0.0.1:8080
+```
+
 ## License
 
 MIT
