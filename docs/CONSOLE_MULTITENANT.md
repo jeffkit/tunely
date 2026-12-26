@@ -43,7 +43,15 @@ tunnels      新增列 owner_id(FK users.id, nullable)  —— NULL 视为 admin
 - 无状态 HMAC 签名 cookie（不建 session 表）：`console_session`，载荷 `{u: username, r: role, exp}`，
   HMAC-SHA256；密钥来源：server 既有 secret 文件机制，无则随 admin key 一并提供配置项。
 - Cookie 属性：`HttpOnly; SameSite=Lax; Path=/`，`Secure` 交给部署层（TLS 终止处加），Max-Age 7 天。
-- 登录失败固定延迟 ~1s（防爆破，对齐既有 portal 经验）。
+- 登录失败固定延迟 ~1s（防爆破，对齐既有 portal 经验）；scrypt 校验在线程池执行
+  （单次 ~40-60ms CPU + 16MiB，同步跑会拖停同进程隧道数据面），用户名不存在时跑
+  同参数 dummy scrypt（不泄露账号存在性时序差）。
+- 登录限流（防爆破，进程内存态）：按来源 IP（X-Forwarded-For 首跳，回退 peer）与
+  按账号双维度独立滑动窗口计数（`console_login_window_seconds`，默认 300s）；
+  窗口内失败达 `console_login_max_failures`（默认 10）即锁定该维度
+  `console_login_lockout_seconds`（默认 600s），期间登录一律 429 `too_many_attempts`
+  （带 `Retry-After`）。登录成功清零该 IP+账号组合的失败计数（单维计数不洗白）；
+  `console_login_max_failures=0` 关闭限流（交部署层 Nginx limit_req）。
 
 ## 5. API 契约（全部 JSON；挂载进现有 FastAPI app）
 
@@ -52,7 +60,7 @@ tunnels      新增列 owner_id(FK users.id, nullable)  —— NULL 视为 admin
 | 方法/路径 | 鉴权 | 语义 |
 |---|---|---|
 | `POST /api/console/register` | 邀请码 | `{username,password,invite_code}` → 201 `{username,role}`；邀请码校验（有效/未过期/未用尽）后 used_count+1 |
-| `POST /api/console/login` | 无 | `{username,password}` → 200 `{username,role}` + Set-Cookie；失败 401（延迟 1s） |
+| `POST /api/console/login` | 无 | `{username,password}` → 200 `{username,role}` + Set-Cookie；失败 401（延迟 1s）；IP/账号触发限流时 429 `too_many_attempts`（§4） |
 | `POST /api/console/logout` | 会话 | 204 + 清 cookie |
 | `GET  /api/console/me` | 会话 | `{username,role,disabled}`；disabled → 403 |
 | `GET  /api/console/tunnels` | 会话 | 我的隧道列表：`[{domain, created_at, online, last_seen_at, bytes_in, bytes_out}]`（**不含 token**） |
@@ -100,7 +108,7 @@ admin key 通道可操作全部（现状不变）。
 
 ## 8. 验收清单
 
-- [ ] 注册（有效/过期/用尽邀请码）、登录（对/错/延迟）、登出、me
+- [ ] 注册（有效/过期/用尽邀请码）、登录（对/错/延迟/限流 429）、登出、me
 - [ ] 租户建隧道 → token 仅创建/rotate 时可见；配额 409；域名冲突 409
 - [ ] 越权访问他人隧道 → 404；admin key 通道不受影响（回归）
 - [ ] rotate 后旧 token 连接被断开、新 token 可连

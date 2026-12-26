@@ -11,11 +11,13 @@
 - 会话 cookie 属性（HttpOnly / SameSite=Lax / Path=/ / Max-Age 7d）与签名校验
 """
 
+import asyncio
 import json
 import time
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock
 
+import anyio.to_thread
 import httpx
 import pytest
 from fastapi import FastAPI
@@ -30,7 +32,8 @@ from tunely.console_api import (
     hash_password,
     mount_console_api,
     resolve_session_secret,
-    verify_password,
+    verify_password_async,
+    verify_password_sync,
 )
 from tunely.database import DatabaseManager
 from tunely.models import Invite
@@ -166,12 +169,40 @@ class TestPasswordHashing:
 
     def test_verify_roundtrip_and_wrong_password(self):
         h = hash_password("right-password")
-        assert verify_password("right-password", h) is True
-        assert verify_password("wrong-password", h) is False
+        assert verify_password_sync("right-password", h) is True
+        assert verify_password_sync("wrong-password", h) is False
 
     def test_verify_malformed_hash_is_false(self):
-        assert verify_password("x", "not-a-valid-hash") is False
-        assert verify_password("x", "md5$1$2$zz$zz") is False
+        assert verify_password_sync("x", "not-a-valid-hash") is False
+        assert verify_password_sync("x", "md5$1$2$zz$zz") is False
+
+    def test_verify_password_async_runs_off_loop_and_equalizes_missing_user(self):
+        """场景 #21：KDF 必须离开事件循环线程；用户不存在时也跑 dummy scrypt"""
+        import asyncio
+        import threading
+
+        h = hash_password("right-password")
+        observed: dict = {}
+
+        async def main():
+            loop_thread_id = threading.get_ident()
+            worker_thread_id = await anyio.to_thread.run_sync(threading.get_ident)
+            # stored=None（用户不存在/被禁用短路路径）走 dummy 哈希，仍为 False 且不抛
+            ok = await verify_password_async("right-password", h)
+            missing_user = await verify_password_async("x", None)
+            observed.update(
+                ok=ok,
+                missing_user=missing_user,
+                loop_thread_id=loop_thread_id,
+                worker_thread_id=worker_thread_id,
+            )
+
+        asyncio.run(main())
+        assert observed["ok"] is True
+        assert observed["missing_user"] is False
+        assert observed["worker_thread_id"] != observed["loop_thread_id"], (
+            "scrypt 在事件循环线程内同步执行"
+        )
 
     def test_salt_is_random_per_hash(self):
         assert hash_password("same") != hash_password("same")
@@ -337,6 +368,144 @@ async def test_login_failure_is_delayed(env):
     )
     assert resp.status_code == 401
     assert time.monotonic() - start >= 0.25
+
+
+# ============== 登录限流（场景 #21：滑动窗口 + 锁定，按 IP/按账号） ==============
+
+
+@pytest.mark.asyncio
+async def test_login_throttle_locks_ip_after_max_failures(env):
+    """同一 IP 连续失败达上限 → 429 too_many_attempts（Retry-After），锁定对任意账号生效"""
+    _, client = env
+    code = await make_invite(client)
+    await register_tenant(client, "alice", code)
+
+    for i in range(10):
+        resp = await client.post(
+            "/api/console/login",
+            json={"username": f"victim{i}", "password": "wrong-password"},
+        )
+        assert resp.status_code == 401, f"第 {i + 1} 次失败应仍是 401"
+
+    # 第 11 次：IP 已锁定 → 429（即便换成正确密码）
+    resp = await client.post(
+        "/api/console/login", json={"username": "alice", "password": "password123"}
+    )
+    assert resp.status_code == 429
+    assert err_code(resp) == "too_many_attempts"
+    assert resp.headers.get("retry-after"), "429 必须带 Retry-After"
+
+
+@pytest.mark.asyncio
+async def test_login_throttle_locks_account_independently(env):
+    """账号维度独立计数：换 IP 打同一账号也 429；其它账号不受影响"""
+    server, client = env
+    code = await make_invite(client)
+    await register_tenant(client, "alice", code)
+    # 把 IP 维度计数上限调大，隔离出账号维度行为
+    server.config.console_login_max_failures = 100
+
+    for i in range(10):
+        resp = await client.post(
+            "/api/console/login",
+            json={"username": "alice", "password": "wrong-password"},
+            headers={"x-forwarded-for": f"10.0.0.{i}"},
+        )
+        assert resp.status_code == 401
+
+    # 第 11 次：换新 IP、密码正确 → 账号维度已锁定，仍 429
+    resp = await client.post(
+        "/api/console/login",
+        json={"username": "alice", "password": "password123"},
+        headers={"x-forwarded-for": "10.9.9.9"},
+    )
+    assert resp.status_code == 429
+
+    # 其它账号不受该账号锁定影响
+    code2 = await make_invite(client)
+    await register_tenant(client, "bob", code2)
+    resp = await client.post(
+        "/api/console/login",
+        json={"username": "bob", "password": "password123"},
+        headers={"x-forwarded-for": "10.9.9.9"},
+    )
+    assert resp.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_login_success_resets_failure_count(env):
+    """登录成功清零该 IP+账号组合的失败计数：失败 9 次 → 成功 → 组合维度从零起算
+
+    单维（ip:/user:）计数保有前 9 次失败不被成功洗白；成功重置的只有 ip+user 组合键。
+    """
+    _, client = env
+    code = await make_invite(client)
+    await register_tenant(client, "alice", code)
+
+    def fail():
+        return client.post(
+            "/api/console/login",
+            json={"username": "alice", "password": "wrong-password"},
+        )
+
+    for _ in range(9):
+        assert (await fail()).status_code == 401
+
+    resp = await client.post(
+        "/api/console/login", json={"username": "alice", "password": "password123"}
+    )
+    assert resp.status_code == 200
+
+    # 单维已累积 9 次失败，再失败 1 次即达上限 10 → 锁定
+    resp = await fail()
+    assert resp.status_code == 401
+    resp = await fail()
+    assert resp.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_login_throttle_disabled_when_max_failures_zero(env):
+    """console_login_max_failures=0 关闭限流（部署层自行限速的场景）"""
+    server, client = await _make_console_env(console_login_max_failures=0)
+    try:
+        code = await make_invite(client)
+        await register_tenant(client, "alice", code)
+
+        for _ in range(12):
+            resp = await client.post(
+                "/api/console/login",
+                json={"username": "alice", "password": "wrong-password"},
+            )
+            assert resp.status_code == 401
+    finally:
+        await _dispose(server, client)
+
+
+@pytest.mark.asyncio
+async def test_login_lockout_expires_after_lockout_seconds(env):
+    """锁定到期自动解除：锁定窗口内 429，过期后正确密码 200"""
+    server, client = await _make_console_env(console_login_lockout_seconds=0.2)
+    try:
+        code = await make_invite(client)
+        await register_tenant(client, "alice", code)
+
+        for _ in range(10):
+            await client.post(
+                "/api/console/login",
+                json={"username": "alice", "password": "wrong-password"},
+            )
+        resp = await client.post(
+            "/api/console/login", json={"username": "alice", "password": "password123"}
+        )
+        assert resp.status_code == 429
+
+        await asyncio.sleep(0.3)
+        resp = await client.post(
+            "/api/console/login", json={"username": "alice", "password": "password123"}
+        )
+        assert resp.status_code == 200
+    finally:
+        await _dispose(server, client)
 
 
 @pytest.mark.asyncio

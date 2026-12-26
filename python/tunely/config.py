@@ -194,6 +194,21 @@ class TunnelServerConfig(BaseSettings):
         description="控制台登录失败固定延迟秒数（防爆破，契约 §4）；0 = 不延迟（仅供测试）"
         "（env: WS_TUNNEL_CONSOLE_LOGIN_FAILURE_DELAY）",
     )
+    console_login_max_failures: int = Field(
+        default=10,
+        description="控制台登录滑动窗口内允许的失败次数上限，超过后锁定（按 IP 与按账号双维度）"
+        "（env: WS_TUNNEL_CONSOLE_LOGIN_MAX_FAILURES）",
+    )
+    console_login_window_seconds: float = Field(
+        default=300.0,
+        description="控制台登录失败计数滑动窗口秒数"
+        "（env: WS_TUNNEL_CONSOLE_LOGIN_WINDOW_SECONDS）",
+    )
+    console_login_lockout_seconds: float = Field(
+        default=600.0,
+        description="超过失败上限后的锁定时长秒数；锁定期间该 IP/账号的登录一律 429"
+        "（env: WS_TUNNEL_CONSOLE_LOGIN_LOCKOUT_SECONDS）",
+    )
 
     model_config = {
         "env_prefix": "WS_TUNNEL_",

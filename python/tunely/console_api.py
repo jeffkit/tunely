@@ -5,7 +5,7 @@
 
 租户面（会话 cookie 鉴权）：
 - POST /api/console/register           邀请码注册
-- POST /api/console/login              登录（失败固定延迟防爆破）
+- POST /api/console/login              登录（失败固定延迟防爆破 + IP/账号限流锁定）
 - POST /api/console/logout             登出（清 cookie）
 - GET  /api/console/me                 当前用户
 - GET  /api/console/tunnels            我的隧道列表（不含 token）
@@ -29,6 +29,11 @@
 - token 明文只在 create / rotate-token 响应出现。
 - 登录失败固定延迟（console_login_failure_delay，默认 1s），用户名不存在与
   密码错误/账号禁用走同一错误路径，不泄露账号存在性。
+- 登录限流（场景 #21）：按来源 IP 与按账号双维度滑动窗口计数
+  （console_login_max_failures/window_seconds/lockout_seconds），超限锁定期间
+  429 too_many_attempts（Retry-After）。scrypt 校验经 anyio.to_thread 在线程池
+  执行（同步跑会阻塞事件循环拖停隧道数据面）；用户名不存在时跑同参数 dummy
+  scrypt，消除账号存在性时序差。
 
 错误统一 `{"error": {"code", "message"}}`（ConsoleError + app 级 handler，
 只对控制台抛出的 ConsoleError 生效，不影响既有 admin 通道的错误形状）。
@@ -51,6 +56,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
+import anyio.to_thread
 from fastapi import APIRouter, Header, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -115,7 +121,7 @@ def hash_password(password: str) -> str:
     )
 
 
-def verify_password(password: str, stored: str) -> bool:
+def verify_password_sync(password: str, stored: str) -> bool:
     """校验密码（格式不符/解析失败一律 False，常数时间比较）"""
     try:
         algo, n, r, p, salt_hex, hash_hex = stored.split("$")
@@ -132,6 +138,129 @@ def verify_password(password: str, stored: str) -> bool:
         return hmac.compare_digest(digest.hex(), hash_hex)
     except (ValueError, TypeError):
         return False
+
+
+# 与真实存储格式同形的占位哈希：用户不存在/格式不符时也跑一遍同参数 scrypt，
+# 消除「跑不跑 KDF」的时序差（账号存在性枚举 oracle）
+_DUMMY_PASSWORD_HASH = hash_password("dummy-password-for-timing")
+
+# scrypt 单次 ~40-60ms CPU + 16MiB 内存（n=2^14），在事件循环里同步跑：
+# 少量并发登录即可拖停同进程的隧道数据面（场景 #21）。必须在线程池执行。
+async def hash_password_async(password: str) -> str:
+    return await anyio.to_thread.run_sync(hash_password, password)
+
+
+async def verify_password_async(password: str, stored: str | None) -> bool:
+    stored_or_dummy = stored if stored else _DUMMY_PASSWORD_HASH
+    return await anyio.to_thread.run_sync(
+        verify_password_sync, password, stored_or_dummy
+    )
+
+
+# ============== 登录限流（滑动窗口 + 锁定，按 IP / 按账号） ==============
+
+
+class LoginThrottle:
+    """登录失败限速器（进程内内存态）
+
+    双维度独立计数：来源 IP（x-forwarded-for 首跳 > peer）与账号名。任一维度
+    窗口内失败数达上限即锁定该维度（429），锁定到期自动解除。登录成功清零
+    该 IP+账号组合的失败计数；其余维度保留（成功不能替其它来源洗白计数）。
+    固定 1s 失败延迟是 await sleep——并发下形同虚设，此处才是真正的爆破限速。
+    """
+
+    def __init__(
+        self,
+        max_failures: int,
+        window_seconds: float,
+        lockout_seconds: float,
+    ):
+        self._max_failures = max_failures
+        self._window = window_seconds
+        self._lockout = lockout_seconds
+        # key → [(失败时刻, ...), ...]；key 形如 "ip:1.2.3.4" / "user:alice"
+        self._failures: dict[str, list[float]] = {}
+        # key → 锁定到期时刻
+        self._locked_until: dict[str, float] = {}
+        self._lock = asyncio.Lock()
+
+    def _locked_pop(self, key: str, now: float) -> None:
+        """锁定到期 → 清锁定标记；失败计数由窗口过滤自然过期，不在此删"""
+        if key in self._locked_until and self._locked_until[key] <= now:
+            self._locked_until.pop(key, None)
+
+    async def check(self, ip: str | None, username: str | None) -> None:
+        """登录前置检查：IP 或账号任一被锁定 → 429 retry_after"""
+        if self._max_failures <= 0:
+            return
+        now = time.monotonic()
+        async with self._lock:
+            for key in self._keys(ip, username):
+                self._locked_pop(key, now)
+                until = self._locked_until.get(key)
+                if until is not None and until > now:
+                    raise ConsoleError(
+                        429,
+                        "too_many_attempts",
+                        "尝试过于频繁，请稍后再试",
+                        retry_after=int((until - now) // 1) + 1,
+                    )
+
+    async def record_failure(self, ip: str | None, username: str | None) -> None:
+        """记录一次失败；任一维度窗口内计数达上限 → 锁定该维度"""
+        if self._max_failures <= 0:
+            return
+        now = time.monotonic()
+        async with self._lock:
+            for key in self._keys(ip, username):
+                self._locked_pop(key, now)
+                timestamps = [t for t in self._failures.get(key, []) if t > now - self._window]
+                timestamps.append(now)
+                self._failures[key] = timestamps
+                if len(timestamps) >= self._max_failures:
+                    self._locked_until[key] = now + self._lockout
+                    self._failures.pop(key, None)
+                    logger.warning(
+                        "控制台登录锁定: %s（窗口 %.0fs 内失败 %d 次，锁定 %.0fs）",
+                        key,
+                        self._window,
+                        self._max_failures,
+                        self._lockout,
+                    )
+
+    async def record_success(self, ip: str | None, username: str | None) -> None:
+        """登录成功：清零该 IP+账号组合的失败计数（成功不能洗白单维计数）"""
+        if self._max_failures <= 0:
+            return
+        if not ip or not username:
+            return
+        async with self._lock:
+            combo = f"ip:{ip}|user:{username}"
+            self._failures.pop(combo, None)
+            self._locked_until.pop(combo, None)
+
+    def _keys(self, ip: str | None, username: str | None) -> list[str]:
+        keys = []
+        if ip:
+            keys.append(f"ip:{ip}")
+        if username:
+            keys.append(f"user:{username}")
+        return keys
+
+
+def _login_client_ip(request: Request) -> str | None:
+    """登录限流用的来源标识：优先 X-Forwarded-For 首跳（nginx 反代场景），回退 peer"""
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        first = forwarded.split(",")[0].strip()
+        if first:
+            return first
+    try:
+        if request.client and request.client.host:
+            return request.client.host
+    except Exception:
+        pass
+    return None
 
 
 # ============== 无状态 HMAC 会话 cookie（契约 §4） ==============
@@ -244,17 +373,22 @@ def resolve_session_secret(config: TunnelServerConfig) -> bytes:
 class ConsoleError(Exception):
     """控制台 API 业务错误；经 console_error_handler 渲染为统一错误形状"""
 
-    def __init__(self, status_code: int, code: str, message: str):
+    def __init__(
+        self, status_code: int, code: str, message: str, retry_after: int | None = None
+    ):
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
+        self.retry_after = retry_after
 
 
 async def console_error_handler(request: Request, exc: ConsoleError) -> JSONResponse:
+    headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
     return JSONResponse(
         status_code=exc.status_code,
         content={"error": {"code": exc.code, "message": exc.message}},
+        headers=headers,
     )
 
 
@@ -413,6 +547,11 @@ def build_console_router(server: "TunnelServer") -> APIRouter:
     """构建 /api/console 路由（绑定 TunnelServer 实例：db/manager/config/审计）"""
     config = server.config
     sessions = ConsoleSessionManager(resolve_session_secret(config))
+    login_throttle = LoginThrottle(
+        max_failures=config.console_login_max_failures,
+        window_seconds=config.console_login_window_seconds,
+        lockout_seconds=config.console_login_lockout_seconds,
+    )
     router = APIRouter(prefix="/api/console", tags=["Console"])
 
     def _require_db():
@@ -505,7 +644,7 @@ def build_console_router(server: "TunnelServer") -> APIRouter:
 
             # 契约 v1.1：注册按邀请码签发角色落 users.role（tenant 默认 / admin 受邀管理员）
             user = await users.create(
-                body.username, hash_password(body.password), role=invite.role
+                body.username, await hash_password_async(body.password), role=invite.role
             )
             # session 上下文退出时统一 commit（失败整体回滚，含消耗额度）
 
@@ -518,17 +657,20 @@ def build_console_router(server: "TunnelServer") -> APIRouter:
     @router.post("/login")
     async def login(request: Request) -> Response:
         body = await _parse_body(request, LoginRequest)
+        username = (body.username or "").strip()
+        ip = _login_client_ip(request)
+        await login_throttle.check(ip, username)
+
         db = _require_db()
         authenticated: User | None = None
         async with db.session() as session:
-            user = await UserRepository(session).get_by_username(
-                (body.username or "").strip()
-            )
-            if (
-                user is not None
-                and not user.disabled
-                and verify_password(body.password or "", user.password_hash)
-            ):
+            user = await UserRepository(session).get_by_username(username)
+            # user is None 时也跑同参数 dummy scrypt（线程池），消除账号存在性时序差
+            if user is not None and not user.disabled:
+                ok = await verify_password_async(body.password or "", user.password_hash)
+            else:
+                ok = await verify_password_async(body.password or "", None)
+            if user is not None and ok:
                 authenticated = user
 
         if authenticated is None:
@@ -536,8 +678,10 @@ def build_console_router(server: "TunnelServer") -> APIRouter:
             delay = config.console_login_failure_delay
             if delay and delay > 0:
                 await asyncio.sleep(delay)
+            await login_throttle.record_failure(ip, username)
             raise ConsoleError(401, "invalid_credentials", "用户名或密码错误")
 
+        await login_throttle.record_success(ip, username)
         response = JSONResponse(
             content={"username": authenticated.username, "role": authenticated.role}
         )
