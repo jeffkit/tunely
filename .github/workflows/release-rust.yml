@@ -4,7 +4,7 @@
 #   - CRATES_IO_TOKEN —— 本仓历史惯用名
 #   - CRATES_TOKEN    —— im-agentproc 跨仓发布通道用的名字
 #     （im-agentproc/.github/workflows/publish-tunely-rust.yml，本仓自身未配 secret 时的实际发布通道）
-# 两个都没配时本 workflow 仅告警跳过，不会失败。
+# 两个都没配时直接失败；发布后校验 crates.io 上能看到该版本（tunely#23）。
 name: release-rust
 
 on:
@@ -51,8 +51,8 @@ jobs:
             used="CRATES_TOKEN"
           fi
           if [ -z "$token" ]; then
-            echo "::warning::Neither CRATES_IO_TOKEN nor CRATES_TOKEN is set — crates.io publish skipped."
-            exit 0
+            echo "::error::Neither CRATES_IO_TOKEN nor CRATES_TOKEN is set — refusing to publish silently (tunely#23)."
+            exit 1
           fi
           echo "Using secret ${used} for crates.io auth."
           version=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
@@ -63,4 +63,22 @@ jobs:
             exit 0
           fi
           echo "$out"
+          exit 1
+
+      - name: Verify the release is visible on crates.io
+        run: |
+          set -uo pipefail
+          # tunely#23：发布命令成功 ≠ 产物可见。crates.io 的索引与 API 有几分钟延迟，
+          # 所以最多等 5 分钟；仍看不到就失败。
+          version=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
+          for i in $(seq 1 10); do
+            if curl -fsSL --max-time 30 -A "tunely-release-verify (GitHub Actions)" \
+              "https://crates.io/api/v1/crates/tunely/$version" -o /dev/null; then
+              echo "crates.io shows tunely $version."
+              exit 0
+            fi
+            echo "tunely $version not visible on crates.io yet ($i/10)…"
+            sleep 30
+          done
+          echo "::error::tunely $version is still not visible on crates.io 5 minutes after publish (tunely#23)."
           exit 1

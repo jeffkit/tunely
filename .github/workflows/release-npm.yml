@@ -2,7 +2,7 @@
 #
 # 前置：仓库 Secrets 需配置 NPM_TOKEN（npmjs.com → Access Tokens，需对包 `tunely`
 # 具备 read+write 权限；该包当前 maintainer 为 jeffkit）。
-# 未配置时本 workflow 仅告警跳过，不会失败（与 release-rust.yml / pypi.yml 语义一致）。
+# 未配置时直接失败；发布后校验 npm 上能看到该版本（tunely#23；与 release-rust.yml / pypi.yml 语义一致）。
 #
 # 版本唯一来源 = typescript/package.json 的 version；src/version.ts 的 CLIENT_VERSION
 # 由 protocol.conformance.test.ts 断言与 package.json 一致，故版本漂移会被测试拦住。
@@ -55,8 +55,8 @@ jobs:
         run: |
           set -uo pipefail
           if [ -z "${NPM_TOKEN:-}" ]; then
-            echo "::warning::Secret NPM_TOKEN is not set — npm publish skipped."
-            exit 0
+            echo "::error::Secret NPM_TOKEN is not set — refusing to publish silently (tunely#23)."
+            exit 1
           fi
           name=$(node -p "require('./package.json').name")
           version=$(node -p "require('./package.json').version")
@@ -69,4 +69,20 @@ jobs:
             exit 0
           fi
           echo "$out"
+          exit 1
+
+      - name: Verify the release is visible on npm
+        run: |
+          set -uo pipefail
+          # tunely#23：发布命令成功 ≠ 产物可见；最多等 3 分钟。
+          version=$(node -p "require('./package.json').version")
+          for i in $(seq 1 9); do
+            if [ "$(npm view "tunely@$version" version --registry=https://registry.npmjs.org/ 2>/dev/null)" = "$version" ]; then
+              echo "npm shows tunely $version."
+              exit 0
+            fi
+            echo "tunely $version not visible on npm yet ($i/9)…"
+            sleep 20
+          done
+          echo "::error::tunely $version is still not visible on npm 3 minutes after publish (tunely#23)."
           exit 1
