@@ -542,6 +542,28 @@ async def test_unauthenticated_console_access_rejected(env):
 
 
 @pytest.mark.asyncio
+async def test_placeholder_password_never_authenticates(env):
+    """回归锚（#21 的落地提交 2ddf8df 引入）：账号不存在/已禁用时登录拿占位哈希比对，
+    而占位口令是源码里的固定值——被禁用的账号曾凭它登录成功（200）。"""
+    server, client = env
+    await register_and_login_client(client)
+    resp = await client.patch(
+        "/api/console/admin/users/alice",
+        json={"disabled": True},
+        headers=ADMIN_HEADERS,
+    )
+    assert resp.status_code == 200
+
+    for username in ("alice", "ghost"):
+        resp = await client.post(
+            "/api/console/login",
+            json={"username": username, "password": "dummy-password-for-timing"},
+        )
+        assert resp.status_code == 401, f"{username} 凭占位口令登录成功"
+        assert err_code(resp) == "invalid_credentials"
+
+
+@pytest.mark.asyncio
 async def test_disabled_user_me_403_and_login_401(env):
     server, client = env
     await register_and_login_client(client)
