@@ -41,7 +41,7 @@
     "@types/node": "^20.11.0",
     "@types/ws": "^8.5.10",
     "typescript": "^7.0.2",
-    "undici-types": "^7.22.0",
+    "undici-types": "^8.14.1",
     "vitest": "^1.2.0"
   },
   "engines": {
