@@ -194,7 +194,8 @@ server {
 
     # —— 路径前缀转发与管理 API ——
     location /t/   { proxy_pass http://127.0.0.1:8000; proxy_set_header Host $host; }
-    location /api/ { proxy_pass http://127.0.0.1:8000; proxy_set_header Host $host; }
+    # X-Forwarded-For：控制台登录限流按来源地址计数靠它（uvicorn 默认信任 127.0.0.1 的代理头）
+location /api/ { proxy_pass http://127.0.0.1:8000; proxy_set_header Host $host; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; }
     location = /health { proxy_pass http://127.0.0.1:8000; }
 
     # —— decoy：像样的静态落地页，其余路径全部落到这里 ——

@@ -46,12 +46,18 @@ tunnels      新增列 owner_id(FK users.id, nullable)  —— NULL 视为 admin
 - 登录失败固定延迟 ~1s（防爆破，对齐既有 portal 经验）；scrypt 校验在线程池执行
   （单次 ~40-60ms CPU + 16MiB，同步跑会拖停同进程隧道数据面），用户名不存在时跑
   同参数 dummy scrypt（不泄露账号存在性时序差）。
-- 登录限流（防爆破，进程内存态）：按来源 IP（X-Forwarded-For 首跳，回退 peer）与
-  按账号双维度独立滑动窗口计数（`console_login_window_seconds`，默认 300s）；
-  窗口内失败达 `console_login_max_failures`（默认 10）即锁定该维度
+- 登录限流（防爆破，进程内存态）：按来源地址与按账号双维度独立滑动窗口计数
+  （`console_login_window_seconds`，默认 300s）；窗口内失败达
+  `console_login_max_failures`（默认 10）即锁定该维度
   `console_login_lockout_seconds`（默认 600s），期间登录一律 429 `too_many_attempts`
-  （带 `Retry-After`）。登录成功清零该 IP+账号组合的失败计数（单维计数不洗白）；
-  `console_login_max_failures=0` 关闭限流（交部署层 Nginx limit_req）。
+  （带 `Retry-After`）。登录成功不清零已有计数；`console_login_max_failures=0` 关闭限流
+  （交部署层 Nginx limit_req）。计数表有条目上限，超限先淘汰最久没再失败的。
+- 来源地址只认连接对端，应用不解析 `X-Forwarded-For`（首跳是客户端自己填的，可伪造）。
+  部署在反代之后时，让反代写 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`，
+  uvicorn 默认信任来自 127.0.0.1 的代理头并取其中最右侧的非信任地址；可信代理在别的
+  地址上时用 `FORWARDED_ALLOW_IPS` 指明，不要设成 `*`。对端是回环/未指定地址
+  （本机反代又没带来访者信息）时**跳过按来源的维度**，只按账号计数——否则所有用户
+  会落进同一个桶，任何人十次失败就能把所有人锁在门外。
 
 ## 5. API 契约（全部 JSON；挂载进现有 FastAPI app）
 
