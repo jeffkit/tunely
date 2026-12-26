@@ -151,10 +151,15 @@ async def hash_password_async(password: str) -> str:
 
 
 async def verify_password_async(password: str, stored: str | None) -> bool:
-    stored_or_dummy = stored if stored else _DUMMY_PASSWORD_HASH
-    return await anyio.to_thread.run_sync(
-        verify_password_sync, password, stored_or_dummy
-    )
+    """有存储哈希才可能通过；没有时只跑一遍同参数占位 scrypt（线程池），恒返回 False。
+
+    占位哈希对应的口令是源码里的固定值——拿它的比对结果当认证结果，等于给
+    「账号不存在 / 已禁用」留一把万能钥匙（2ddf8df 引入的回归，本函数封死）。
+    """
+    if stored:
+        return await anyio.to_thread.run_sync(verify_password_sync, password, stored)
+    await anyio.to_thread.run_sync(verify_password_sync, password, _DUMMY_PASSWORD_HASH)
+    return False
 
 
 # ============== 登录限流（滑动窗口 + 锁定，按 IP / 按账号） ==============
@@ -665,12 +670,13 @@ def build_console_router(server: "TunnelServer") -> APIRouter:
         authenticated: User | None = None
         async with db.session() as session:
             user = await UserRepository(session).get_by_username(username)
-            # user is None 时也跑同参数 dummy scrypt（线程池），消除账号存在性时序差
+            # 账号不存在或已禁用时也跑同参数 dummy scrypt（线程池），消除账号存在性时序差；
+            # 这两种情形一律不认证（verify_password_async 无存储哈希时恒为 False）
             if user is not None and not user.disabled:
                 ok = await verify_password_async(body.password or "", user.password_hash)
             else:
                 ok = await verify_password_async(body.password or "", None)
-            if user is not None and ok:
+            if user is not None and not user.disabled and ok:
                 authenticated = user
 
         if authenticated is None:
