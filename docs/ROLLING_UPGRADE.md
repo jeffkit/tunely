@@ -90,8 +90,8 @@ systemctl restart tunely-server
 
 ### 4.3 安装源与判据规则（评审抓出的三个必翻车点）
 
-- **tag 纪律**：仓库目前只有 `python-v0.5.0` 一个 tag。发布即打 tag（沿用 `python-vX.Y.Z` 或统一定 `vX.Y.Z`），安装/回滚一律 `git+https://github.com/jeffkit/tunely@<ref>#subdirectory=python`——**仓库根没有 pyproject.toml**（在 `python/` 子目录），不带 `#subdirectory` 无法构建。
-- **PyPI 不可作回滚源**：PyPI 上 tunely 停在 0.4.1（2026-06），0.5+ 从未发布。`uv tool install tunely==0.7.0` 会装到 0.4.1 或直接失败。
+- **tag 纪律**：发布即打 tag（沿用 `python-vX.Y.Z` / `rust-vX.Y.Z`）。截至 2026-12-27：python 有 `python-v0.5.0` 到 `python-v0.12.0` 共 7 个，rust 有 `rust-v0.2.0` 到 `rust-v0.4.0` 共 3 个；crates.io 上的 rust 0.5.0（2026-09-30 发布）**没有对应 tag**，它的发布点从仓库里确认不了（把版本号改成 0.5.0 的是 `0b6c4c3`，同一天其后还有 3 个改了 `rust/` 的提交）。安装/回滚一律 `git+https://github.com/jeffkit/tunely@<ref>#subdirectory=python`——**仓库根没有 pyproject.toml**（在 `python/` 子目录），不带 `#subdirectory` 无法构建。
+- **回滚源只认 git ref**：截至 2026-12-27，各 registry 都有发布——PyPI 最新 0.12.0（2026-10-22）、crates.io 0.5.0、npm 0.5.0——但 registry 可能滞后于主干（rust 主干已是 0.6.0），版本集也和 tag 对不齐，所以回滚目标以 tag/commit 为准。另外 **PyPI 0.10.0 带安全缺口，不要部署**：`/forward` 无鉴权，修复提交 `8e1c728` 落在 `python-v0.10.0` 之后、`python-v0.12.0` 之前。查 registry 版本用官方接口（`https://pypi.org/pypi/tunely/json`），内网镜像会滞后——本条修订前的两处事实（「0.5+ 从未发布」「只有 `python-v0.5.0` 一个 tag」）都是这么来的。
 - **健康门判据**：`/api/tunnels/{d}/forward` 路由今天返回 **HTTP 200 + body 里 `status=503`**（`response_model=ForwardResponse`，状态码在 body 内）。所以探测判据必须是 **HTTP 200 且 `body.status` 为 2xx/3xx**；只看 HTTP 状态码的健康门永远绿灯。未来若做 drain，503+`Retry-After` 必须在**路由层**用 `HTTPException(status_code=503, headers={"Retry-After": "10"})` 发（body 包裹路径带不上真头）；浏览器路径 `/t/{d}/`（app.py）已把状态映射到 HTTP 层，可作为探测替代。
 
 ### 4.4 推迟项（每项挂明确再触发条件，防过度设计）
