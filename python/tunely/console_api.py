@@ -34,6 +34,8 @@
   429 too_many_attempts（Retry-After）。scrypt 校验经 anyio.to_thread 在线程池
   执行（同步跑会阻塞事件循环拖停隧道数据面）；用户名不存在时跑同参数 dummy
   scrypt，消除账号存在性时序差。
+  来源地址只认连接对端（tunely#35）：应用不解析 X-Forwarded-For——部署在反代之后时
+  由 uvicorn 的代理头处理取真实来访地址；对端是回环/未指定地址时跳过按来源的维度。
 
 错误统一 `{"error": {"code", "message"}}`（ConsoleError + app 级 handler，
 只对控制台抛出的 ConsoleError 生效，不影响既有 admin 通道的错误形状）。
@@ -47,6 +49,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import re
@@ -165,13 +168,20 @@ async def verify_password_async(password: str, stored: str | None) -> bool:
 # ============== 登录限流（滑动窗口 + 锁定，按 IP / 按账号） ==============
 
 
+# 计数表与锁定表的条目上限（tunely#35）：账号名与来源地址都来自请求，不能让它们把内存撑大。
+_LOGIN_TRACKED_KEYS_MAX = 10_000
+
+
 class LoginThrottle:
     """登录失败限速器（进程内内存态）
 
-    双维度独立计数：来源 IP（x-forwarded-for 首跳 > peer）与账号名。任一维度
-    窗口内失败数达上限即锁定该维度（429），锁定到期自动解除。登录成功清零
-    该 IP+账号组合的失败计数；其余维度保留（成功不能替其它来源洗白计数）。
+    双维度独立计数：来源地址（由 _login_client_ip 解析，分辨不出时为 None）与账号名。
+    任一维度窗口内失败数达上限即锁定该维度（429），锁定到期自动解除。登录成功
+    不清零任何计数——一次成功不能替同一来源或同一账号洗白之前的失败。
     固定 1s 失败延迟是 await sleep——并发下形同虚设，此处才是真正的爆破限速。
+
+    计数表与锁定表有条目上限：超限先清掉已滑出窗口/已到期的键，仍超限则淘汰
+    最久没再失败的键（锁定表淘汰最早到期的锁）。
     """
 
     def __init__(
@@ -188,6 +198,7 @@ class LoginThrottle:
         # key → 锁定到期时刻
         self._locked_until: dict[str, float] = {}
         self._lock = asyncio.Lock()
+        self._max_keys = _LOGIN_TRACKED_KEYS_MAX
 
     def _locked_pop(self, key: str, now: float) -> None:
         """锁定到期 → 清锁定标记；失败计数由窗口过滤自然过期，不在此删"""
@@ -232,17 +243,32 @@ class LoginThrottle:
                         self._max_failures,
                         self._lockout,
                     )
+            self._trim(now)
 
-    async def record_success(self, ip: str | None, username: str | None) -> None:
-        """登录成功：清零该 IP+账号组合的失败计数（成功不能洗白单维计数）"""
-        if self._max_failures <= 0:
-            return
-        if not ip or not username:
-            return
-        async with self._lock:
-            combo = f"ip:{ip}|user:{username}"
-            self._failures.pop(combo, None)
-            self._locked_until.pop(combo, None)
+    @property
+    def tracked_keys(self) -> int:
+        """当前记着的失败计数键数（测试与观测用）"""
+        return len(self._failures)
+
+    def _trim(self, now: float) -> None:
+        """计数表/锁定表超限时收缩（调用方需持锁）"""
+        if len(self._failures) > self._max_keys:
+            horizon = now - self._window
+            for key in [k for k, ts in self._failures.items() if ts[-1] <= horizon]:
+                self._failures.pop(key, None)
+            overflow = len(self._failures) - self._max_keys
+            if overflow > 0:
+                oldest = sorted(self._failures.items(), key=lambda item: item[1][-1])
+                for key, _ in oldest[:overflow]:
+                    self._failures.pop(key, None)
+        if len(self._locked_until) > self._max_keys:
+            for key in [k for k, until in self._locked_until.items() if until <= now]:
+                self._locked_until.pop(key, None)
+            overflow = len(self._locked_until) - self._max_keys
+            if overflow > 0:
+                soonest = sorted(self._locked_until.items(), key=lambda item: item[1])
+                for key, _ in soonest[:overflow]:
+                    self._locked_until.pop(key, None)
 
     def _keys(self, ip: str | None, username: str | None) -> list[str]:
         keys = []
@@ -254,18 +280,31 @@ class LoginThrottle:
 
 
 def _login_client_ip(request: Request) -> str | None:
-    """登录限流用的来源标识：优先 X-Forwarded-For 首跳（nginx 反代场景），回退 peer"""
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        first = forwarded.split(",")[0].strip()
-        if first:
-            return first
+    """登录限流用的来源地址；分辨不出终端地址时返回 None（这一维度不计数）。
+
+    只认连接对端，不解析 X-Forwarded-For（tunely#35）：该头的首跳是客户端自己填的，
+    按它计数等于没有按来源限流。部署在反代之后时由 uvicorn 的代理头中间件改写
+    对端地址（默认信任 127.0.0.1，取其中最右侧的非信任地址），应用拿到的已经是
+    真实来访地址。
+    """
     try:
-        if request.client and request.client.host:
-            return request.client.host
+        peer = request.client.host if request.client else None
     except Exception:
-        pass
-    return None
+        peer = None
+    return _end_user_address(peer) if peer else None
+
+
+def _end_user_address(host: str) -> str | None:
+    """回环/未指定地址 → None；不是 IP 字面量的原样返回（测试客户端、unix socket 等）。
+
+    对端是回环地址意味着请求来自本机反代、又没带来访者信息——这时所有用户会落进
+    同一个桶，任何人十次失败就能把所有人锁在门外，所以宁可不按来源计数。
+    """
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    return None if address.is_loopback or address.is_unspecified else host
 
 
 # ============== 无状态 HMAC 会话 cookie（契约 §4） ==============
@@ -687,7 +726,6 @@ def build_console_router(server: "TunnelServer") -> APIRouter:
             await login_throttle.record_failure(ip, username)
             raise ConsoleError(401, "invalid_credentials", "用户名或密码错误")
 
-        await login_throttle.record_success(ip, username)
         response = JSONResponse(
             content={"username": authenticated.username, "role": authenticated.role}
         )

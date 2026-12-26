@@ -21,12 +21,15 @@ import anyio.to_thread
 import httpx
 import pytest
 from fastapi import FastAPI
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from tunely.config import TunnelServerConfig
 from tunely.console_api import (
+    _LOGIN_TRACKED_KEYS_MAX,
     ConsoleError,
     ConsoleSessionManager,
     InviteRepository,
+    LoginThrottle,
     UserRepository,
     console_error_handler,
     hash_password,
@@ -48,7 +51,12 @@ ADMIN_HEADERS = {"x-api-key": ADMIN_KEY}
 # ============== 环境搭建 ==============
 
 
-async def _make_console_env(**config_overrides) -> tuple[TunnelServer, httpx.AsyncClient]:
+async def _make_console_env(
+    *,
+    peer: tuple[str, int] = ("203.0.113.9", 40000),
+    wrap=None,
+    **config_overrides,
+) -> tuple[TunnelServer, httpx.AsyncClient]:
     """构造内存库 TunnelServer + 挂载控制台路由的 httpx 客户端
 
     不走 server.initialize()（避免后台 flush/log 任务），直接注入 db——
@@ -74,7 +82,10 @@ async def _make_console_env(**config_overrides) -> tuple[TunnelServer, httpx.Asy
     app.include_router(server.router)
     mount_console_api(app, server)
     client = httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        # 默认给一个非回环的对端地址：登录限流对回环对端不按来源计数，
+        # 而 httpx 的默认对端恰好是 127.0.0.1。wrap 用来在 app 外再套一层 ASGI 中间件。
+        transport=httpx.ASGITransport(app=wrap(app) if wrap else app, client=peer),
+        base_url="http://testserver",
     )
     return server, client
 
@@ -397,46 +408,47 @@ async def test_login_throttle_locks_ip_after_max_failures(env):
 
 
 @pytest.mark.asyncio
-async def test_login_throttle_locks_account_independently(env):
-    """账号维度独立计数：换 IP 打同一账号也 429；其它账号不受影响"""
-    server, client = env
-    code = await make_invite(client)
-    await register_tenant(client, "alice", code)
-    # 把 IP 维度计数上限调大，隔离出账号维度行为
-    server.config.console_login_max_failures = 100
+async def test_login_throttle_locks_account_independently():
+    """账号维度独立计数：同一账号失败达上限即锁定，与来源无关；其它账号不受影响
 
-    for i in range(10):
+    对端用回环地址——这时来源维度不计数（tunely#35），正好把账号维度的行为隔离出来。
+    """
+    server, client = await _make_console_env(peer=("127.0.0.1", 50000))
+    try:
+        code = await make_invite(client)
+        await register_tenant(client, "alice", code)
+
+        for i in range(10):
+            resp = await client.post(
+                "/api/console/login",
+                json={"username": "alice", "password": "wrong-password"},
+                headers={"x-forwarded-for": f"10.0.0.{i}"},  # 来源头换来换去也不影响账号维度
+            )
+            assert resp.status_code == 401
+
+        # 第 11 次：密码正确 → 账号维度已锁定，仍 429
         resp = await client.post(
-            "/api/console/login",
-            json={"username": "alice", "password": "wrong-password"},
-            headers={"x-forwarded-for": f"10.0.0.{i}"},
+            "/api/console/login", json={"username": "alice", "password": "password123"}
         )
-        assert resp.status_code == 401
+        assert resp.status_code == 429 and err_code(resp) == "too_many_attempts"
 
-    # 第 11 次：换新 IP、密码正确 → 账号维度已锁定，仍 429
-    resp = await client.post(
-        "/api/console/login",
-        json={"username": "alice", "password": "password123"},
-        headers={"x-forwarded-for": "10.9.9.9"},
-    )
-    assert resp.status_code == 429
-
-    # 其它账号不受该账号锁定影响
-    code2 = await make_invite(client)
-    await register_tenant(client, "bob", code2)
-    resp = await client.post(
-        "/api/console/login",
-        json={"username": "bob", "password": "password123"},
-        headers={"x-forwarded-for": "10.9.9.9"},
-    )
-    assert resp.status_code == 200
+        # 其它账号不受该账号锁定影响
+        code2 = await make_invite(client)
+        await register_tenant(client, "bob", code2)
+        resp = await client.post(
+            "/api/console/login", json={"username": "bob", "password": "password123"}
+        )
+        assert resp.status_code == 200
+    finally:
+        await _dispose(server, client)
 
 
 @pytest.mark.asyncio
 async def test_login_success_resets_failure_count(env):
-    """登录成功清零该 IP+账号组合的失败计数：失败 9 次 → 成功 → 组合维度从零起算
+    """登录成功不清零已有计数：失败 9 次 → 成功 → 再失败 1 次即达上限 10 → 锁定
 
-    单维（ip:/user:）计数保有前 9 次失败不被成功洗白；成功重置的只有 ip+user 组合键。
+    一次成功不能替同一来源或同一账号洗白之前的失败（tunely#35 顺带更正：原来文档里
+    写的「IP+账号组合键」从未被写入过，对应的空代码已删除）。
     """
     _, client = env
     code = await make_invite(client)
@@ -461,6 +473,104 @@ async def test_login_success_resets_failure_count(env):
     assert resp.status_code == 401
     resp = await fail()
     assert resp.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_login_throttle_ignores_x_forwarded_for(env):
+    """来源只认连接对端：请求头里的 X-Forwarded-For 怎么换都换不了计数桶（tunely#35）"""
+    _, client = env
+    code = await make_invite(client)
+    await register_tenant(client, "alice", code)
+
+    for i in range(10):
+        resp = await client.post(
+            "/api/console/login",
+            json={"username": f"victim{i}", "password": "wrong-password"},
+            headers={"x-forwarded-for": f"198.51.100.{i}"},
+        )
+        assert resp.status_code == 401
+
+    resp = await client.post(
+        "/api/console/login",
+        json={"username": "alice", "password": "password123"},
+        headers={"x-forwarded-for": "203.0.113.200"},
+    )
+    assert resp.status_code == 429 and err_code(resp) == "too_many_attempts"
+
+
+@pytest.mark.asyncio
+async def test_login_throttle_skips_the_ip_dimension_for_a_loopback_peer():
+    """对端是回环地址（本机反代、没带来访者信息）时不按来源计数：锁不住别人（tunely#35）"""
+    server, client = await _make_console_env(peer=("127.0.0.1", 50000), console_login_failure_delay=0)
+    try:
+        code = await make_invite(client)
+        await register_tenant(client, "alice", code)
+
+        for i in range(12):
+            resp = await client.post(
+                "/api/console/login",
+                json={"username": f"victim{i}", "password": "wrong-password"},
+            )
+            assert resp.status_code == 401
+
+        resp = await client.post(
+            "/api/console/login", json={"username": "alice", "password": "password123"}
+        )
+        assert resp.status_code == 200  # 别人的失败没有把 alice 锁在门外
+    finally:
+        await _dispose(server, client)
+
+
+@pytest.mark.asyncio
+async def test_login_throttle_behind_a_trusted_proxy_counts_the_real_client():
+    """经可信反代时按真实来访地址计数：换首跳换不了桶，换个真实来源才是新桶（tunely#35）
+
+    uvicorn 默认开启代理头处理并信任 127.0.0.1；这里用同一个中间件包住 app 走一遍。
+    """
+    server, client = await _make_console_env(
+        peer=("127.0.0.1", 50000),
+        console_login_failure_delay=0,
+        wrap=lambda app: ProxyHeadersMiddleware(app, trusted_hosts="127.0.0.1"),
+    )
+    try:
+        code = await make_invite(client)
+        await register_tenant(client, "alice", code)
+
+        for i in range(10):
+            resp = await client.post(
+                "/api/console/login",
+                json={"username": f"victim{i}", "password": "wrong-password"},
+                headers={"x-forwarded-for": f"forged-{i}, 198.51.100.7"},
+            )
+            assert resp.status_code == 401
+
+        login = {"username": "alice", "password": "password123"}
+        resp = await client.post(
+            "/api/console/login",
+            json=login,
+            headers={"x-forwarded-for": "another-forged-hop, 198.51.100.7"},
+        )
+        assert resp.status_code == 429  # 同一个真实来源：首跳换了也还是锁着
+        resp = await client.post(
+            "/api/console/login",
+            json=login,
+            headers={"x-forwarded-for": "forged, 198.51.100.8"},
+        )
+        assert resp.status_code == 200  # 另一个真实来源：新桶
+    finally:
+        await _dispose(server, client)
+
+
+@pytest.mark.asyncio
+async def test_login_throttle_tables_are_bounded():
+    """计数表有条目上限：上万个不同来源各失败一次，不会全都留在内存里（tunely#35）"""
+    throttle = LoginThrottle(max_failures=10, window_seconds=300.0, lockout_seconds=600.0)
+    for i in range(_LOGIN_TRACKED_KEYS_MAX + 500):
+        await throttle.record_failure(f"10.{i // 65536 % 256}.{i // 256 % 256}.{i % 256}", None)
+    assert throttle.tracked_keys <= _LOGIN_TRACKED_KEYS_MAX
+    # 刚失败过的键留着，最久没失败的先淘汰
+    await throttle.record_failure("192.0.2.1", None)
+    await throttle.check("192.0.2.1", None)
 
 
 @pytest.mark.asyncio
