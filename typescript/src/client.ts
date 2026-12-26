@@ -137,8 +137,6 @@ interface TcpConnState {
 
 /** 目标 → 服务端方向回包队列上限：队满丢包（UDP 有损语义，不积压内存） */
 const UDP_QUEUE_MAXSIZE = 64;
-/** UDP 收包缓冲区：对齐主流 MTU 之上的裕量（更大的数据报被截断，UDP 语义可接受） */
-const UDP_RECV_BUF_SIZE = 65536;
 
 /** 单个本地 UDP 会话的状态（协议 v2 udp） */
 interface UdpSessionState {
@@ -1251,7 +1249,9 @@ export class TunnelClient {
     } catch {
       // 已关闭：忽略
     }
-  }  /**
+  }
+
+  /**
    * 向服务端回执 udp_close（幂等：每条会话最多发送一次；
    * 经串行链发送：排在未发完的 0x03 帧之后）
    */
